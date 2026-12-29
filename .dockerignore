@@ -4,6 +4,8 @@
 !go.mod
 !go.sum
 !app.js
+!editor.js
+!frontend_test.mjs
 !package*.json
 !web/
 !web/index.html

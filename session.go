@@ -1,16 +1,36 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"time"
 )
 
 const sessionLife = 30 * 24 * time.Hour
 
-func initSessions() {
+func enforceDBPermissions(dataDir string) {
+	if dataDir == "" {
+		return
+	}
+	if err := os.Chmod(dataDir, 0700); err != nil {
+		log.Printf("chmod data dir failed: %v", err)
+	}
+	for _, name := range []string{"wish.db", "wish.db-wal", "wish.db-shm", "wish.db-journal"} {
+		p := filepath.Join(dataDir, name)
+		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+			if err := os.Chmod(p, 0600); err != nil {
+				log.Printf("chmod %s failed: %v", name, err)
+			}
+		}
+	}
+}
+
+func initSessions(ctx context.Context) {
 	for _, q := range []string{
 		"CREATE TABLE IF NOT EXISTS wish_sessions(token_hash TEXT PRIMARY KEY, csrf TEXT NOT NULL, expires_at INTEGER NOT NULL)",
 		"CREATE INDEX IF NOT EXISTS wish_session_expiry ON wish_sessions(expires_at)",
@@ -31,8 +51,13 @@ func initSessions() {
 	go func() {
 		ticker := time.NewTicker(time.Hour)
 		defer ticker.Stop()
-		for range ticker.C {
-			clean()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				clean()
+			}
 		}
 	}()
 }
@@ -52,7 +77,16 @@ func sessionFor(r *http.Request) (string, string, error) {
 }
 
 func sendSession(w http.ResponseWriter, value string, exp time.Time, age int) {
-	http.SetCookie(w, &http.Cookie{Name: "wish", Value: value, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Expires: exp, MaxAge: age})
+	http.SetCookie(w, &http.Cookie{
+		Name:     "wish",
+		Value:    value,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   cfg.CookieSecure,
+		SameSite: http.SameSiteStrictMode,
+		Expires:  exp,
+		MaxAge:   age,
+	})
 }
 
 func loginSession(w http.ResponseWriter, previous string) (string, error) {

@@ -12,3 +12,17 @@ services:
     environment:
       GOMAXPROCS: "1"
       GOMEMLIMIT: 200MiB
+      TZ: ${TZ:-Asia/Shanghai}
+      WISH_BIND: ${WISH_BIND:-0.0.0.0}
+      # 生产 HTTPS 反向代理示例请参考 .env.example（如 https://panel.example.com）
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
+      SITE_DIR: ${SITE_DIR:-/state/site}
+      DATA_DIR: ${DATA_DIR:-/state/data}
+      PUBLIC_DIR: ${PUBLIC_DIR:-/state/public}
+      RELEASES_DIR: ${RELEASES_DIR:-/state/releases}
+      HUGO_BINARY: ${HUGO_BINARY:-/usr/local/bin/hugo}
+    # 静态站点 Web 服务（Nginx/Caddy）可将宿主机 ./state/releases/current（或 ./state/public）以只读方式挂载。
+    # 切勿将 ./state/data 暴露给静态 Web 服务。

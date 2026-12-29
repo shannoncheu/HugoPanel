@@ -5,6 +5,7 @@
 /data/
 /site/
 /public/
+/releases/
 /state/
 /stage-*/
 /runtime/
@@ -13,8 +14,10 @@
 *.db*
 *.pem
 *.key
+*.crt
 *.log
 *.tgz
 .env*
+!.env.example
 __pycache__/
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"embed"
 	"encoding/json"
@@ -15,15 +16,19 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"io/fs"
 	"log"
+	"math"
 	"net/http"
 	"os"
-	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 //go:embed web
@@ -33,14 +38,13 @@ var mu sync.Mutex
 
 var retry time.Time
 var failed int
-var site = "site"
 var valid = regexp.MustCompile("^[a-zA-Z0-9_-]+[.]md$")
-var short = regexp.MustCompile("^/p/([0-9]+)/$")
+var short = regexp.MustCompile("^/p/([0-9]{1,15})/$")
 
 type Post struct {
-	File, Text, Base, Title, URL, Date, Format string
-	Tags                                       []string
-	Draft, Pending                             bool
+	File, Text, Base, Title, URL, Date, RawDate, Format string
+	Tags                                                []string
+	Draft, Pending, Conflict, BadMeta                   bool
 }
 type Input struct {
 	Post
@@ -48,20 +52,41 @@ type Input struct {
 }
 
 func digest(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
-func meta(p *Post) error {
-	s := strings.ReplaceAll(p.Text, "\r\n", "\n")
-	if len(s) < 8 {
-		return fmt.Errorf("缺少文章属性")
+
+func splitFrontmatter(text string) (sep, raw string, ok bool) {
+	s := strings.TrimPrefix(text, "\xef\xbb\xbf")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	if len(s) < 7 {
+		return "", "", false
 	}
-	sep := s[:3]
+	sep = s[:3]
 	if (sep != "+++" && sep != "---") || s[3] != '\n' {
-		return fmt.Errorf("需要 TOML 或 YAML 头部")
+		return "", "", false
 	}
-	_, h, ok := strings.Cut(s[3:], "\n"+sep)
-	if !ok || (h != "" && !strings.HasPrefix(h, "\n")) {
-		return fmt.Errorf("属性分隔符无效")
+	rest := s[4:]
+	if rest == sep || strings.HasPrefix(rest, sep+"\n") {
+		return sep, "", true
 	}
-	raw, _, _ := strings.Cut(s[4:], "\n"+sep)
+	offset := 0
+	for {
+		idx := strings.Index(rest[offset:], "\n"+sep)
+		if idx < 0 {
+			return "", "", false
+		}
+		pos := offset + idx
+		after := pos + 1 + len(sep)
+		if after == len(rest) || rest[after] == '\n' {
+			return sep, rest[:pos], true
+		}
+		offset = after
+	}
+}
+
+func meta(p *Post) error {
+	sep, raw, ok := splitFrontmatter(p.Text)
+	if !ok {
+		return fmt.Errorf("需要有效的 TOML 或 YAML 头部")
+	}
 	var v struct {
 		Title string
 		URL   string
@@ -75,7 +100,25 @@ func meta(p *Post) error {
 		err = toml.Unmarshal([]byte(raw), &v)
 	} else {
 		p.Format = "YAML"
-		err = yaml.Unmarshal([]byte(raw), &v)
+		if strings.TrimSpace(raw) != "" {
+			var doc yaml.Node
+			err = yaml.Unmarshal([]byte(raw), &doc)
+			if err == nil && doc.Kind == yaml.DocumentNode && len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
+				m := doc.Content[0]
+				for i := 0; i+1 < len(m.Content); i += 2 {
+					if m.Content[i].Kind == yaml.ScalarNode {
+						low := strings.ToLower(m.Content[i].Value)
+						switch low {
+						case "title", "url", "date", "tags", "draft":
+							m.Content[i].Value = low
+						}
+					}
+				}
+				err = m.Decode(&v)
+			} else if err == nil && doc.Kind != 0 && len(doc.Content) > 0 && doc.Content[0].Kind != yaml.MappingNode {
+				err = fmt.Errorf("属性必须为映射对象")
+			}
+		}
 	}
 	if err != nil || strings.TrimSpace(v.Title) == "" {
 		return fmt.Errorf("请检查文章属性和标题")
@@ -84,26 +127,51 @@ func meta(p *Post) error {
 	p.Tags = v.Tags
 	p.URL = v.URL
 	p.Draft = v.Draft
-	p.Date = fmt.Sprint(v.Date)
-	if len(p.Date) > 10 {
-		p.Date = p.Date[:10]
+	p.Date = ""
+	p.RawDate = ""
+	if v.Date != nil {
+		switch d := v.Date.(type) {
+		case time.Time:
+			p.RawDate = d.UTC().Format(time.RFC3339)
+			p.Date = d.Format("2006-01-02")
+		default:
+			s := strings.TrimSpace(fmt.Sprint(v.Date))
+			if t, parseErr := time.Parse(time.RFC3339, s); parseErr == nil {
+				p.RawDate = t.UTC().Format(time.RFC3339)
+			} else {
+				p.RawDate = s
+			}
+			runes := []rune(s)
+			if len(runes) > 10 {
+				p.Date = string(runes[:10])
+			} else {
+				p.Date = s
+			}
+		}
 	}
 	return nil
 }
+
 func load(file string) (Post, error) {
 	p := Post{File: file}
-	b, e := os.ReadFile(filepath.Join(site, "content/blog", file))
+	blogPath, e := safeBlogPath(cfg.SiteDir, file)
+	if e != nil {
+		return p, e
+	}
+	b, e := os.ReadFile(blogPath)
 	if e != nil && !os.IsNotExist(e) {
 		return p, e
 	}
+	diskBase := digest(b)
 	p.Text = string(b)
-	p.Base = digest(b)
+	p.Base = diskBase
 	var base, body string
 	err := db.QueryRow("SELECT body,base FROM drafts WHERE file=?", file).Scan(&body, &base)
 	if err == nil {
 		p.Text = body
 		p.Base = base
 		p.Pending = true
+		p.Conflict = base != diskBase
 	} else if err != sql.ErrNoRows {
 		return p, err
 	} else if e != nil {
@@ -111,11 +179,13 @@ func load(file string) (Post, error) {
 	}
 	if meta(&p) != nil {
 		p.Title = file
+		p.BadMeta = true
 	}
 	return p, nil
 }
+
 func list() ([]Post, error) {
-	files, e := os.ReadDir(site + "/content/blog")
+	files, e := os.ReadDir(filepath.Join(cfg.SiteDir, "content", "blog"))
 	if e != nil {
 		return nil, e
 	}
@@ -135,7 +205,13 @@ func list() ([]Post, error) {
 			rows.Close()
 			return nil, e
 		}
-		names[s] = true
+		if valid.MatchString(s) && s != "_index.md" {
+			names[s] = true
+		}
+	}
+	if e = rows.Err(); e != nil {
+		rows.Close()
+		return nil, e
 	}
 	rows.Close()
 	out := []Post{}
@@ -146,19 +222,34 @@ func list() ([]Post, error) {
 		}
 		out = append(out, p)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		di, dj := out[i].RawDate, out[j].RawDate
+		if di == "" {
+			di = out[i].Date
+		}
+		if dj == "" {
+			dj = out[j].Date
+		}
+		if di != dj {
+			return di > dj
+		}
+		return out[i].File < out[j].File
+	})
 	return out, nil
 }
+
 func next() (int, error) {
 	max := 0
 	scan := func(url string) {
 		if m := short.FindStringSubmatch(url); m != nil {
-			n, _ := strconv.Atoi(m[1])
-			if n > max {
+			n, err := strconv.Atoi(m[1])
+			if err == nil && n > max {
 				max = n
 			}
 		}
 	}
-	e := filepath.WalkDir(site+"/content", func(path string, d fs.DirEntry, e error) error {
+	contentDir := filepath.Join(cfg.SiteDir, "content")
+	e := filepath.WalkDir(contentDir, func(path string, d fs.DirEntry, e error) error {
 		if e != nil {
 			return e
 		}
@@ -179,88 +270,68 @@ func next() (int, error) {
 		return 0, e
 	}
 	ps, e := list()
+	if e != nil {
+		return 0, e
+	}
 	for _, p := range ps {
 		scan(p.URL)
 	}
 	var reserved int
-	if e == nil {
-		e = db.QueryRow("SELECT coalesce(max(id),0) FROM numbers").Scan(&reserved)
+	if e = db.QueryRow("SELECT coalesce(max(id),0) FROM numbers").Scan(&reserved); e != nil {
+		return 0, e
 	}
 	if reserved > max {
 		max = reserved
 	}
-	return max + 1, e
+	if max >= math.MaxInt {
+		return 0, fmt.Errorf("短链编号已达上限")
+	}
+	return max + 1, nil
 }
-func build(p Post, preview bool) (string, error) {
-	dir, e := os.MkdirTemp(".", "stage-")
-	if e != nil {
-		return "", e
+
+func urlConflict(file, targetURL string) (bool, error) {
+	contentDir := filepath.Join(cfg.SiteDir, "content")
+	targetRel := filepath.Clean(filepath.Join("blog", file))
+	conflict := false
+	err := filepath.WalkDir(contentDir, func(path string, d fs.DirEntry, e error) error {
+		if e != nil {
+			return e
+		}
+		if conflict || !d.Type().IsRegular() || !strings.HasSuffix(path, ".md") {
+			return nil
+		}
+		rel, err := filepath.Rel(contentDir, path)
+		if err != nil {
+			return err
+		}
+		if filepath.Clean(rel) == targetRel {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		q := Post{Text: string(b)}
+		if meta(&q) == nil && q.URL == targetURL {
+			conflict = true
+		}
+		return nil
+	})
+	if err != nil || conflict {
+		return conflict, err
 	}
-	defer os.RemoveAll(dir)
-	if e = os.CopyFS(dir, os.DirFS(site)); e != nil {
-		return "", e
+	ps, err := list()
+	if err != nil {
+		return false, err
 	}
-	rel := "content/blog/" + p.File
-	if e = os.WriteFile(filepath.Join(dir, rel), []byte(p.Text), 0644); e != nil {
-		return "", e
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	args := []string{"--gc", "--minify", "--cleanDestinationDir", "--destination", "public"}
-	if preview {
-		args = append(args, "-D", "-F")
-	}
-	exe := os.Getenv("HUGO_BINARY")
-	if exe == "" {
-		exe, _ = filepath.Abs("tools/hugo")
-	}
-	cmd := exec.CommandContext(ctx, exe, args...)
-	cmd.Dir = dir
-	b, e := cmd.CombinedOutput()
-	if e != nil {
-		log.Print(string(b))
-		return "", fmt.Errorf("Hugo 构建失败，请检查文章或构建日志")
-	}
-	page, e := os.ReadFile(filepath.Join(dir, "public", p.URL, "index.html"))
-	if e != nil {
-		return "", fmt.Errorf("未生成目标页面，请检查日期、短链和 draft 字段")
-	}
-	if preview {
-		return string(page), nil
-	}
-	dest := filepath.Join(site, rel)
-	old, e := os.ReadFile(dest)
-	missing := os.IsNotExist(e)
-	if (e != nil && !missing) || digest(old) != p.Base {
-		return "", fmt.Errorf("文件已变化")
-	}
-	if e = os.Rename(filepath.Join(dir, rel), dest); e != nil {
-		return "", e
-	}
-	prev := filepath.Join(dir, "old")
-	_, err := os.Stat("public")
-	if err == nil {
-		e = os.Rename("public", prev)
-	} else if !os.IsNotExist(err) {
-		e = err
-	}
-	if e == nil {
-		e = os.Rename(filepath.Join(dir, "public"), "public")
-		if e != nil && err == nil {
-			os.Rename(prev, "public")
+	for _, q := range ps {
+		if q.File != file && q.URL == targetURL {
+			return true, nil
 		}
 	}
-	if e != nil {
-		if missing {
-			os.Remove(dest)
-		} else {
-			os.WriteFile(dest, old, 0644)
-		}
-		return "", e
-	}
-	_, e = db.Exec("DELETE FROM drafts WHERE file=?", p.File)
-	return "", e
+	return false, nil
 }
+
 func api(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
@@ -270,8 +341,8 @@ func api(w http.ResponseWriter, r *http.Request) {
 		reply(true)
 		return
 	}
-	if r.Method != "POST" || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Origin") != "http://127.0.0.1:55531" || r.Host != "127.0.0.1:55531" {
-		bad(403, "仅限本地隧道访问")
+	if err := verifyRequest(r, cfg); err != nil {
+		bad(403, err.Error())
 		return
 	}
 	var x Input
@@ -312,8 +383,8 @@ func api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if setup {
-			if len(x.Password) < 12 || len(x.Password) > 72 {
-				bad(400, "密码需要 12–72 字节")
+			if utf8.RuneCountInString(x.Password) < 12 || len(x.Password) > 72 {
+				bad(400, "密码需要至少 12 个字符且不超过 72 字节")
 				return
 			}
 			hash, e = bcrypt.GenerateFromPassword([]byte(x.Password), 12)
@@ -342,7 +413,7 @@ func api(w http.ResponseWriter, r *http.Request) {
 		reply(map[string]string{"token": csrf})
 		return
 	}
-	if !auth || r.Header.Get("X-CSRF") != csrf {
+	if !auth || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF")), []byte(csrf)) != 1 {
 		bad(401, "请重新登录")
 		return
 	}
@@ -371,8 +442,15 @@ func api(w http.ResponseWriter, r *http.Request) {
 		h := []string{}
 		for rows.Next() {
 			var s string
-			rows.Scan(&s)
+			if e = rows.Scan(&s); e != nil {
+				bad(500, "读取失败")
+				return
+			}
 			h = append(h, s)
+		}
+		if e = rows.Err(); e != nil {
+			bad(500, "读取失败")
+			return
 		}
 		reply(h)
 	case "/api/new":
@@ -398,7 +476,30 @@ func api(w http.ResponseWriter, r *http.Request) {
 			bad(500, "新建失败")
 			return
 		}
-		p, _ := load(f)
+		p, e := load(f)
+		if e != nil {
+			bad(500, "读取失败")
+			return
+		}
+		reply(p)
+	case "/api/discard":
+		if !valid.MatchString(x.File) || x.File == "_index.md" {
+			bad(400, "路径无效")
+			return
+		}
+		if _, e := db.Exec("DELETE FROM drafts WHERE file=?", x.File); e != nil {
+			bad(500, "放弃草稿失败")
+			return
+		}
+		p, e := load(x.File)
+		if os.IsNotExist(e) {
+			reply(map[string]any{"deleted": true, "file": x.File})
+			return
+		}
+		if e != nil {
+			bad(500, "读取失败")
+			return
+		}
 		reply(p)
 	case "/api/save", "/api/preview", "/api/publish":
 		if !valid.MatchString(x.File) || x.File == "_index.md" {
@@ -410,19 +511,32 @@ func api(w http.ResponseWriter, r *http.Request) {
 			bad(404, "文章不存在")
 			return
 		}
-		b, e := os.ReadFile(filepath.Join(site, "content/blog", x.File))
-		if (e != nil && !os.IsNotExist(e)) || digest(b) != x.Base || p.Base != x.Base || r.Header.Get("X-Revision") != digest([]byte(p.Text)) {
+		blogPath, e := safeBlogPath(cfg.SiteDir, x.File)
+		if e != nil {
+			bad(400, "路径无效")
+			return
+		}
+		b, diskErr := os.ReadFile(blogPath)
+		if (diskErr != nil && !os.IsNotExist(diskErr)) || digest(b) != x.Base || p.Base != x.Base || r.Header.Get("X-Revision") != digest([]byte(p.Text)) {
 			bad(409, "内容已变化，请复制当前内容后重新加载")
 			return
 		}
 		p.Text = x.Text
 		if r.URL.Path == "/api/save" {
-			_, e = db.Exec("INSERT OR REPLACE INTO drafts VALUES(?,?,?)", p.File, p.Text, p.Base)
+			if diskErr == nil && digest([]byte(p.Text)) == p.Base {
+				_, e = db.Exec("DELETE FROM drafts WHERE file=?", p.File)
+			} else {
+				_, e = db.Exec("INSERT OR REPLACE INTO drafts VALUES(?,?,?)", p.File, p.Text, p.Base)
+			}
 			if e != nil {
 				bad(500, "暂存失败")
 				return
 			}
-			p, _ = load(p.File)
+			p, e = load(p.File)
+			if e != nil {
+				bad(500, "读取失败")
+				return
+			}
 			reply(p)
 			return
 		}
@@ -430,23 +544,21 @@ func api(w http.ResponseWriter, r *http.Request) {
 			bad(400, "请检查标题、属性和 /p/数字/ 短链")
 			return
 		}
-		ps, e := list()
+		conflict, e := urlConflict(p.File, p.URL)
 		if e != nil {
 			bad(500, "读取失败")
 			return
 		}
-		for _, q := range ps {
-			if q.File != p.File && q.URL == p.URL {
-				bad(409, "短链已占用")
-				return
-			}
+		if conflict {
+			bad(409, "短链已占用")
+			return
 		}
 		preview := r.URL.Path == "/api/preview"
 		if !preview && p.Draft {
 			bad(400, "发布前请把 draft 改为 false")
 			return
 		}
-		page, e := build(p, preview)
+		page, e := build(r.Context(), p, preview)
 		if !preview {
 			result := "已发布"
 			if e != nil {
@@ -461,42 +573,70 @@ func api(w http.ResponseWriter, r *http.Request) {
 		if preview {
 			reply(page)
 		} else {
-			p, _ = load(p.File)
+			p, e = load(p.File)
+			if e != nil {
+				bad(500, "读取失败")
+				return
+			}
 			reply(p)
 		}
 	default:
 		bad(404, "无此接口")
 	}
 }
+
 func main() {
-	bind := "127.0.0.1"
-	if os.Getenv("WISH_BIND") == "0.0.0.0" {
-		bind = "0.0.0.0"
+	loaded, err := loadConfig()
+	if err != nil {
+		log.Fatal(err)
 	}
-	port := "55530"
-	if os.Getenv("WISH_SMOKE") == "1" {
-		port = "55532"
-	}
+	cfg = loaded
+	cleanupStages(cfg.ReleasesDir)
+	dbPath := filepath.Join(cfg.DataDir, "wish.db")
 	var e error
-	db, e = sql.Open("sqlite3", "file:data/wish.db")
+	db, e = sql.Open("sqlite3", "file:"+filepath.ToSlash(dbPath))
 	if e != nil {
 		log.Fatal(e)
 	}
+	defer db.Close()
 	db.SetMaxOpenConns(1)
 	for _, s := range []string{"CREATE TABLE IF NOT EXISTS admin(id INTEGER PRIMARY KEY,hash BLOB)", "CREATE TABLE IF NOT EXISTS drafts(file TEXT PRIMARY KEY,body TEXT,base TEXT)", "CREATE TABLE IF NOT EXISTS numbers(id INTEGER PRIMARY KEY)", "CREATE TABLE IF NOT EXISTS history(msg TEXT)"} {
 		if _, e = db.Exec(s); e != nil {
 			log.Fatal(e)
 		}
 	}
-	initSessions()
+	bgCtx, stopBg := context.WithCancel(context.Background())
+	defer stopBg()
+	initSessions(bgCtx)
+	enforceDBPermissions(cfg.DataDir)
 	staticHandler(http.DefaultServeMux)
 	http.HandleFunc("/api/", api)
-	srv := http.Server{Addr: bind + ":" + port, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 45 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Cache-Control", "no-store")
-		http.DefaultServeMux.ServeHTTP(w, r)
-	})}
-	log.Fatal(srv.ListenAndServe())
+	srv := &http.Server{
+		Addr:              cfg.Bind + ":" + cfg.Port,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      90 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Cache-Control", "no-store")
+			http.DefaultServeMux.ServeHTTP(w, r)
+		}),
+	}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		sig := <-sigCh
+		log.Printf("received %s, shutting down", sig)
+		stopBg()
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			log.Printf("shutdown error: %v", err)
+		}
+	}()
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
 }
 

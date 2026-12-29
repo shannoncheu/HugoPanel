@@ -1,0 +1,405 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+)
+
+func setupTestEnv(t *testing.T) (string, func()) {
+	t.Helper()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(tmp, "data")
+	siteDir := filepath.Join(tmp, "site")
+	releasesDir := filepath.Join(tmp, "releases")
+	publicDir := filepath.Join(tmp, "public")
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(siteDir, "content/blog"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(releasesDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	oldDB, oldCfg, oldRetry, oldFailed, oldHook := db, cfg, retry, failed, afterReleaseSwitchHook
+	cfg = Config{
+		BaseDir:      tmp,
+		SiteDir:      siteDir,
+		DataDir:      dataDir,
+		PublicDir:    publicDir,
+		ReleasesDir:  releasesDir,
+		AllowedHosts: map[string]bool{"127.0.0.1:55531": true},
+		CookieSecure: false,
+		TrustProxy:   false,
+		Bind:         "127.0.0.1",
+		Port:         "55530",
+	}
+	afterReleaseSwitchHook = nil
+	retry = time.Time{}
+	failed = 0
+	db, err = sql.Open("sqlite3", "file:"+filepath.ToSlash(filepath.Join(dataDir, "wish.db")))
+	if err != nil {
+		os.Chdir(origWD)
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	for _, s := range []string{
+		"CREATE TABLE IF NOT EXISTS admin(id INTEGER PRIMARY KEY,hash BLOB)",
+		"CREATE TABLE IF NOT EXISTS drafts(file TEXT PRIMARY KEY,body TEXT,base TEXT)",
+		"CREATE TABLE IF NOT EXISTS numbers(id INTEGER PRIMARY KEY)",
+		"CREATE TABLE IF NOT EXISTS history(msg TEXT)",
+	} {
+		if _, err := db.Exec(s); err != nil {
+			db.Close()
+			os.Chdir(origWD)
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	initSessions(ctx)
+	enforceDBPermissions(dataDir)
+	return tmp, func() {
+		cancel()
+		db.Close()
+		db, cfg, retry, failed, afterReleaseSwitchHook = oldDB, oldCfg, oldRetry, oldFailed, oldHook
+		os.Chdir(origWD)
+	}
+}
+
+func apiCall(t *testing.T, path string, body any, cookie *http.Cookie, csrf, rev string) (*httptest.ResponseRecorder, map[string]any) {
+	t.Helper()
+	b, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:55531/api/"+path, bytes.NewReader(b))
+	req.Host = "127.0.0.1:55531"
+	req.Header.Set("Origin", "http://127.0.0.1:55531")
+	req.Header.Set("Content-Type", "application/json")
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	if csrf != "" {
+		req.Header.Set("X-CSRF", csrf)
+	}
+	if rev != "" {
+		req.Header.Set("X-Revision", rev)
+	}
+	rec := httptest.NewRecorder()
+	api(rec, req)
+	var out map[string]any
+	json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec, out
+}
+
+func TestMetaParsing(t *testing.T) {
+	// Missing date should not produce "<nil>"
+	p := Post{Text: "+++\ntitle = \"No Date\"\nurl = \"/p/1/\"\n+++\nBody"}
+	if err := meta(&p); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if p.Date != "" || p.RawDate != "" {
+		t.Fatalf("expected empty date, got Date=%q RawDate=%q", p.Date, p.RawDate)
+	}
+
+	// Non-ASCII date should truncate by runes without corrupting UTF-8
+	p = Post{Text: "+++\ntitle = \"CN Date\"\ndate = \"2025年12月01日星期一\"\nurl = \"/p/2/\"\n+++\n"}
+	if err := meta(&p); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !utf8.ValidString(p.Date) || utf8.RuneCountInString(p.Date) != 10 {
+		t.Fatalf("bad rune truncation: %q", p.Date)
+	}
+	if p.Date != "2025年12月01" {
+		t.Fatalf("got %q", p.Date)
+	}
+
+	// Empty YAML frontmatter should not swallow body up to next ---
+	p = Post{Text: "---\n---\nHello\n---\nWorld\n"}
+	err := meta(&p)
+	if err == nil || p.Format != "YAML" {
+		t.Fatalf("expected empty YAML title error with Format=YAML, got err=%v format=%q", err, p.Format)
+	}
+
+	// Empty TOML frontmatter
+	p = Post{Text: "+++\n+++\nBody"}
+	err = meta(&p)
+	if err == nil || p.Format != "TOML" {
+		t.Fatalf("expected empty TOML title error with Format=TOML, got err=%v format=%q", err, p.Format)
+	}
+
+	// YAML case-insensitive keys
+	p = Post{Text: "---\nTitle: \"Mixed\"\nURL: /p/3/\nTags: [Go, Hugo]\nDraft: true\nDate: \"2025-12-03T10:00:00Z\"\n---\nBody"}
+	if err := meta(&p); err != nil {
+		t.Fatalf("unexpected YAML error: %v", err)
+	}
+	if p.Title != "Mixed" || p.URL != "/p/3/" || len(p.Tags) != 2 || !p.Draft || p.Date != "2025-12-03" {
+		t.Fatalf("unexpected parsed fields: %+v", p)
+	}
+
+	// Multiline string containing delimiter-like prefix and BOM/CRLF
+	p = Post{Text: "\xef\xbb\xbf+++\r\ntitle = \"Multi\"\r\ndesc = \"\"\"\r\n+++not-end\r\n\"\"\"\r\nurl = \"/p/4/\"\r\n+++\r\nBody"}
+	if err := meta(&p); err != nil {
+		t.Fatalf("unexpected multiline error: %v", err)
+	}
+	if p.Title != "Multi" || p.URL != "/p/4/" {
+		t.Fatalf("unexpected parsed fields: %+v", p)
+	}
+}
+
+func TestNextOverflowProtection(t *testing.T) {
+	_, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	// Huge 20-digit URL should be ignored by short regex and not overflow
+	huge := "+++\ntitle = \"Huge\"\nurl = \"/p/99999999999999999999/\"\n+++\n"
+	if err := os.WriteFile("site/content/blog/huge.md", []byte(huge), 0644); err != nil {
+		t.Fatal(err)
+	}
+	n, err := next()
+	if err != nil || n != 1 {
+		t.Fatalf("expected next()=1, got %d, err=%v", n, err)
+	}
+
+	// Direct math.MaxInt in numbers table must error instead of wrapping negative
+	if _, err := db.Exec("INSERT INTO numbers VALUES(?)", int64(math.MaxInt)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := next(); err == nil {
+		t.Fatal("expected overflow error when numbers contains math.MaxInt")
+	}
+}
+
+func TestURLConflictChecksDiskAndOtherDirs(t *testing.T) {
+	_, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	postA := "+++\ntitle = \"A\"\nurl = \"/p/1/\"\n+++\n"
+	if err := os.WriteFile("site/content/blog/a.md", []byte(postA), 0644); err != nil {
+		t.Fatal(err)
+	}
+	otherPage := "---\ntitle: \"Other\"\nurl: /p/2/\n---\n"
+	if err := os.MkdirAll("site/content/pages", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("site/content/pages/about.md", []byte(otherPage), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Draft moves A from /p/1/ to /p/99/, but disk still has A at /p/1/
+	draftA := "+++\ntitle = \"A\"\nurl = \"/p/99/\"\n+++\n"
+	if _, err := db.Exec("INSERT INTO drafts VALUES(?,?,?)", "a.md", draftA, digest([]byte(postA))); err != nil {
+		t.Fatal(err)
+	}
+
+	conflict, err := urlConflict("b.md", "/p/1/")
+	if err != nil || !conflict {
+		t.Fatalf("expected conflict with disk URL masked by draft, got conflict=%v err=%v", conflict, err)
+	}
+	conflict, err = urlConflict("b.md", "/p/99/")
+	if err != nil || !conflict {
+		t.Fatalf("expected conflict with draft URL, got conflict=%v err=%v", conflict, err)
+	}
+	conflict, err = urlConflict("b.md", "/p/2/")
+	if err != nil || !conflict {
+		t.Fatalf("expected conflict with content/pages URL, got conflict=%v err=%v", conflict, err)
+	}
+	conflict, err = urlConflict("a.md", "/p/1/")
+	if err != nil || conflict {
+		t.Fatalf("expected no self-conflict, got conflict=%v err=%v", conflict, err)
+	}
+}
+
+func TestListDeterministicSorting(t *testing.T) {
+	_, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	write := func(name, date string) {
+		body := "+++\ntitle = \"" + name + "\"\ndate = \"" + date + "\"\nurl = \"/p/1/\"\n+++\n"
+		if err := os.WriteFile(filepath.Join("site/content/blog", name), []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("c.md", "2025-12-01T10:00:00Z")
+	write("a.md", "2025-12-01T10:00:00Z")
+	write("b.md", "2025-12-01T12:00:00Z")
+
+	ps, err := list()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := []string{ps[0].File, ps[1].File, ps[2].File}
+	want := []string{"b.md", "a.md", "c.md"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestPasswordValidationAndSaveRevertAndDiscard(t *testing.T) {
+	_, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	// 4 Chinese characters = 12 UTF-8 bytes, must be rejected (< 12 runes)
+	rec, _ := apiCall(t, "login", map[string]string{"Password": "密码测试"}, nil, "", "")
+	if rec.Code != 400 {
+		t.Fatalf("expected 400 for 4 CJK chars, got %d", rec.Code)
+	}
+	// > 72 bytes must be rejected
+	rec, _ = apiCall(t, "login", map[string]string{"Password": strings.Repeat("a", 73)}, nil, "", "")
+	if rec.Code != 400 {
+		t.Fatalf("expected 400 for 73-byte password, got %d", rec.Code)
+	}
+	// 12 ASCII characters must succeed
+	rec, out := apiCall(t, "login", map[string]string{"Password": "validpass123"}, nil, "", "")
+	if rec.Code != 200 {
+		t.Fatalf("expected 200 for valid password, got %d (%v)", rec.Code, out)
+	}
+	cookie := rec.Result().Cookies()[0]
+	csrf := out["token"].(string)
+
+	// Prepare disk post
+	diskText := "+++\ntitle = \"Original\"\nurl = \"/p/1/\"\n+++\nHello"
+	if err := os.WriteFile("site/content/blog/a.md", []byte(diskText), 0644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := load("a.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Save modified content -> creates draft
+	modText := diskText + " world"
+	p.Text = modText
+	rec, saved := apiCall(t, "save", p, cookie, csrf, digest([]byte(diskText)))
+	if rec.Code != 200 || saved["Pending"] != true {
+		t.Fatalf("expected Pending=true after save, got %d %v", rec.Code, saved)
+	}
+	// Revert content back to diskText -> deletes draft
+	p.Text = diskText
+	rec, reverted := apiCall(t, "save", p, cookie, csrf, digest([]byte(modText)))
+	if rec.Code != 200 || reverted["Pending"] != false {
+		t.Fatalf("expected Pending=false after revert, got %d %v", rec.Code, reverted)
+	}
+	var cnt int
+	db.QueryRow("SELECT count(*) FROM drafts WHERE file='a.md'").Scan(&cnt)
+	if cnt != 0 {
+		t.Fatalf("expected draft deleted after revert, got count=%d", cnt)
+	}
+
+	// Create draft, then modify disk externally -> Conflict=true & 409, then /api/discard recovers
+	p.Text = modText
+	rec, _ = apiCall(t, "save", p, cookie, csrf, digest([]byte(diskText)))
+	if rec.Code != 200 {
+		t.Fatalf("expected 200 saving draft, got %d", rec.Code)
+	}
+	extText := diskText + " external"
+	if err := os.WriteFile("site/content/blog/a.md", []byte(extText), 0644); err != nil {
+		t.Fatal(err)
+	}
+	conflicted, err := load("a.md")
+	if err != nil || !conflicted.Conflict {
+		t.Fatalf("expected Conflict=true, got %+v err=%v", conflicted, err)
+	}
+	rec, _ = apiCall(t, "save", conflicted, cookie, csrf, digest([]byte(modText)))
+	if rec.Code != 409 {
+		t.Fatalf("expected 409 on stale draft save, got %d", rec.Code)
+	}
+	rec, discarded := apiCall(t, "discard", map[string]string{"File": "a.md"}, cookie, csrf, "")
+	if rec.Code != 200 || discarded["Text"] != extText || discarded["Conflict"] != false || discarded["Pending"] != false {
+		t.Fatalf("expected discard to return fresh disk file, got %d %v", rec.Code, discarded)
+	}
+
+	// Discard draft whose disk file does not exist -> deleted: true
+	if _, err := db.Exec("INSERT INTO drafts VALUES(?,?,?)", "gone.md", modText, digest(nil)); err != nil {
+		t.Fatal(err)
+	}
+	rec, del := apiCall(t, "discard", map[string]string{"File": "gone.md"}, cookie, csrf, "")
+	if rec.Code != 200 || del["deleted"] != true {
+		t.Fatalf("expected deleted=true for orphan draft, got %d %v", rec.Code, del)
+	}
+}
+
+func TestStaticHandlerMethodAndGzipQ(t *testing.T) {
+	if acceptsGzip("gzip;q=0") || acceptsGzip("gzip; q=0.0, br") {
+		t.Fatal("expected gzip;q=0 to be rejected")
+	}
+	if !acceptsGzip("deflate, gzip;q=0.5") || !acceptsGzip("gzip") {
+		t.Fatal("expected gzip to be accepted")
+	}
+
+	mux := http.NewServeMux()
+	staticHandler(mux)
+
+	// POST to static path should return 405
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("expected 405 Allow GET, HEAD, got %d Allow=%q", rec.Code, rec.Header().Get("Allow"))
+	}
+
+	// HEAD should return 200 with empty body
+	req = httptest.NewRequest(http.MethodHead, "/", nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+		t.Fatalf("expected 200 empty body for HEAD, got %d len=%d", rec.Code, rec.Body.Len())
+	}
+
+	// gzip;q=0 should not set Content-Encoding: gzip
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept-Encoding", "gzip;q=0")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("unexpected gzip encoding: %q", rec.Header().Get("Content-Encoding"))
+	}
+}
+
+func TestCleanupStagesCleansOnlyTemps(t *testing.T) {
+	_, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	stageDir := filepath.Join(cfg.ReleasesDir, ".stage-abc")
+	tmpLink := filepath.Join(cfg.ReleasesDir, ".link-tmp-xyz")
+	relDir := filepath.Join(cfg.ReleasesDir, "release-20261229-120000-000000001")
+	if err := os.MkdirAll(stageDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(relDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Base(relDir), tmpLink); err != nil {
+		t.Fatal(err)
+	}
+	cleanupStages(cfg.ReleasesDir)
+
+	if _, err := os.Stat(stageDir); !os.IsNotExist(err) {
+		t.Fatalf("expected .stage-abc removed, got err=%v", err)
+	}
+	if _, err := os.Lstat(tmpLink); !os.IsNotExist(err) {
+		t.Fatalf("expected .link-tmp-xyz removed, got err=%v", err)
+	}
+	if _, err := os.Stat(relDir); err != nil {
+		t.Fatalf("expected release dir preserved, got err=%v", err)
+	}
+}
