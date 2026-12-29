@@ -22,7 +22,7 @@ window.panelStatus = fetch('/api/status',{method:'POST',headers:{'Content-Type':
 
 <template v-if="token">
 <aside :class="{expanded}"><div class="brand"><span lang="ko">아기고양이</span><button class="mobile" style="width:auto" @click="expanded=false">×</button></div>
-<button class="row" @click="search"><icon name="Search"></icon>搜索 <small class="end muted">Ctrl K</small></button>
+<button class="row" @click="search"><icon name="Search"></icon>搜索 </button>
 <button class="row" v-for="t in ['全部文章','草稿箱','构建记录']" :class="{active:!post&&tab===t}" @click="go(t)"><icon :name="t==='全部文章'?'Files':t==='草稿箱'?'FilePenLine':'History'"></icon>{{t}}</button>
 <div class="sub">文件　 /　blog</div>
 <div class="tree"><button class="row" v-for="p in posts" :title="p.File" :class="{active:p.File===post?.File}" @click="open(p)"><icon name="FileText"></icon><span>{{p.Pending?'• ':''}}{{p.Title}}</span></button></div>
