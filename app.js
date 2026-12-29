@@ -15,7 +15,7 @@ md.renderer.rules.link_open=()=>'<span class="link">'
 md.renderer.rules.link_close=()=>'</span>'
 const sortPosts=ps=>ps.sort((a,b)=>b.Date.localeCompare(a.Date))
 let draw
-function initial(){return {front:'',startBody:'',focus:false,split:false,showMeta:false,count:0,rendered:'',tagPublish:false,tagSaving:false,tagText:'',tagError:'',selected:[],
+function initial(){return {front:'',startBody:'',focus:false,split:false,showMeta:false,previewReady:false,count:0,rendered:'',tagPublish:false,tagSaving:false,tagText:'',tagError:'',selected:[],
 groups:[['Undo2','Redo2'],['Heading1','Heading2','Heading3'],['Bold','Italic','Strikethrough','Code'],['Link2','Image'],['List','ListOrdered','ListChecks','TextQuote'],['SquareCode','Table2','Minus','FoldVertical']],
 labels:{Undo2:'撤销',Redo2:'重做',Heading1:'一级标题',Heading2:'二级标题',Heading3:'三级标题',Bold:'加粗 Ctrl+B',Italic:'斜体 Ctrl+I',Strikethrough:'删除线',Code:'行内代码',Link2:'链接',Image:'图片地址',List:'无序列表',ListOrdered:'有序列表',ListChecks:'任务列表',TextQuote:'引用',SquareCode:'代码块',Table2:'表格',Minus:'分隔线',FoldVertical:'折叠详情'}}}
 function withTags(front,tags){
@@ -139,7 +139,7 @@ dirty(){return !!(view&&this.post&&this.body()!==this.post.Text)},
 wrap(a,b=a){let r=view.state.selection.main;view.dispatch({changes:{from:r.from,to:r.to,insert:a+view.state.sliceDoc(r.from,r.to)+b}});view.focus()},
 update(p){this.post=p;let i=this.posts.findIndex(x=>x.File===p.File);if(i>=0)this.posts[i]=p},
 save(){clearTimeout(timer);queue=queue.then(async()=>{if(!this.dirty())return true;this.status='暂存中';let p=await this.api('save',{...this.post,Text:this.body()},await hash(this.post.Text));if(!p){this.status='暂存失败';return false}this.update(p);this.status=this.dirty()?'待暂存':'已暂存';return !this.dirty()});return queue},
-async preview(){if(this.page){this.page='';return}if(!this.busy&&await this.save()){this.busy=true;let h=await this.api('preview',this.post,await hash(this.post.Text));this.busy=false;if(h&&!this.dirty()){const dark=document.body.classList.contains('dark');const tint=dark?'#e6e5ed':'#282730';const paper=dark?'#202025':'#ffffff';const themeCss='<style>html,body{background:'+paper+' !important;color:'+tint+' !important}body{min-height:0 !important;margin:0 auto !important}</style>';this.page='<meta http-equiv="Content-Security-Policy" content="default-src '+ "'none'; style-src 'unsafe-inline'; img-src data:"+'">'+themeCss+h}}},
+async preview(){if(this.page){this.page='';this.previewReady=false;return}if(!this.busy&&await this.save()){this.busy=true;let h=await this.api('preview',this.post,await hash(this.post.Text));this.busy=false;if(h&&!this.dirty()){this.previewReady=false;const dark=document.body.classList.contains('dark');const tint=dark?'#e6e5ed':'#282730';const paper=dark?'#202025':'#ffffff';const themeCss='<style>html,body{background:'+paper+' !important;color:'+tint+' !important}body{min-height:0 !important;margin:0 auto !important}</style>';this.page='<meta http-equiv="Content-Security-Policy" content="default-src '+ "'none'; style-src 'unsafe-inline'; img-src data:"+'">'+themeCss+h}}},
 async publish(){if(this.busy||!await this.save())return;this.busy=true;this.status='构建中';let p=await this.api('publish',this.post,await hash(this.post.Text));this.busy=false;this.status=p?'测试站已发布':'发布失败';if(p)this.update(p)}
 }
 })
