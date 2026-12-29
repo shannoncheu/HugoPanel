@@ -1,0 +1,15 @@
+**
+!Dockerfile
+!*.go
+!go.mod
+!go.sum
+!app.js
+!package*.json
+!web/
+!web/index.html
+!web/style.css
+!testdata/
+!testdata/**
+!session_test.py
+!smoke.py
+!entrypoint.sh

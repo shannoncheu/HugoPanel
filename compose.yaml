@@ -1,0 +1,14 @@
+services:
+  panel:
+    image: ghcr.io/shannoncheu/hugopanel:${WISH_TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:55530:55530"
+    volumes:
+      - ./state:/state
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      GOMAXPROCS: "1"
+      GOMEMLIMIT: 200MiB

@@ -1,0 +1,47 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Wish · HugoPanel</title><script>window.wishReady=fetch("/api/status",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"}).then(r=>r.ok?r.json():null).catch(()=>null)</script><script defer src="/app.js"></script><link rel="stylesheet" href="/style.css"><style>
+[v-cloak]{display:none}input{color:inherit;border:1px solid var(--line);padding:11px;background:var(--bg);border-radius:8px;font:inherit;min-width:0}form{max-width:360px;margin:20vh auto;display:grid;gap:17px;padding:20px}form button{justify-content:center}aside button{width:100%;text-align:left}aside button span,td:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}aside button span{flex:1}.cm-editor{font-size:16px;line-height:1.9;min-height:46vh}.cm-editor .cm-content{font-family:Consolas,"Microsoft YaHei",monospace;caret-color:var(--tx)}.cm-editor.cm-focused{outline:0}.cm-editor .cm-cursor{border-color:var(--tx)}.cm-editor .cm-gutters{display:none}.cm-editor .cm-activeLine{background:var(--tag)}.dark .cm-content span{color:#c5b1fb}iframe{width:100%;height:72vh;border:none;background:white;border-radius:8px}.error{position:fixed;bottom:42px;right:15px;background:#ffe8de;color:#983510;max-width:90vw;padding:15px;z-index:5}header{gap:8px}header .bold{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}header button{flex:none}.tools{gap:6px}.library td:first-child{max-width:36vw}tr[role=button]{cursor:pointer}tr[role=button]:hover{background:var(--side)}.library h1{margin-top:12px}article{margin-top:24px}article h1{margin:16px 0;overflow-wrap:anywhere}button:disabled{opacity:.5}.library input{width:100%;margin:14px 0}.brand small{font-size:11px}.mobile{display:none}@media(max-width:950px){.mobile{display:flex}aside.expanded{display:flex;z-index:4;box-shadow:0 0 0 100vw #0005}.library td{padding:12px 5px}.library td:first-child{max-width:46vw}footer{font-size:11px}header .bold{display:none}}
+</style>
+<div id="app" v-cloak><div :class="{focus:focus&&post}"><div v-if="!ready" class="loading">Wish　·　正在连接工作区…</div>
+<button class="error" v-if="err" @click="err=''">{{err}}　×</button>
+<form v-if="ready&&!token" @submit.prevent="login"><div class="brand">🐱 Wish <small>HugoPanel</small></div><h2>{{setup?'创建管理员密码':'欢迎回来'}}</h2><div class="muted">{{setup?'请使用独立的测试密码，至少 12 个字符。':'登录个人写作空间'}}</div><input v-model="pass" type="password" required placeholder="密码" :autocomplete="setup?'new-password':'current-password'"><button class="primary">{{setup?'初始化并进入':'登录'}}</button></form>
+<template v-if="token">
+<aside :class="{expanded}"><div class="brand">🐱 Wish <small>测试服</small><button class="mobile" style="width:auto" @click="expanded=false">×</button></div>
+<button class="row" @click="search"><icon name="Search"></icon>搜索 <small class="end muted">Ctrl K</small></button>
+<button class="row" v-for="t in ['全部文章','草稿箱','构建记录']" :class="{active:!post&&tab===t}" @click="go(t)"><icon :name="t==='全部文章'?'Files':t==='草稿箱'?'FilePenLine':'History'"></icon>{{t}}</button>
+<div class="sub">文件　 /　blog</div>
+<div class="tree"><button class="row" v-for="p in posts" :title="p.File" :class="{active:p.File===post?.File}" @click="open(p)"><icon name="FileText"></icon><span>{{p.Pending?'• ':''}}{{p.Title}}</span></button></div>
+<div class="sub">标签</div><button class="row" v-for="t in tags" @click="go('全部文章',t)">#　{{t}}</button>
+<button class="row" style="margin-top:auto" @click="logout">退出登录</button></aside>
+<header><button class="mobile" @click="expanded=true">☰</button><button @click="go('全部文章')">文章</button><span class="bold optional">/　{{post?.Title||tab}}</span><span class="end"></span><button @click="theme" title="切换明暗"><icon name="SunMoon"></icon></button><template v-if="post"><button @click="save">暂存</button><button @click="preview" :disabled="busy">{{page?'返回编辑':busy?'处理中…':'Hugo 预览'}}</button><button class="primary" @click="chooseTags(true)" :disabled="!!page||busy">测试发布</button></template><button v-else class="primary" @click="create">＋ 新建文章</button></header>
+<main><article v-if="post" :class="{wide:split&&!page}"><h1>{{post.Title}}</h1><div class="flex muted tagrow">{{post.Date}}　<span class="tag" v-for="t in post.Tags">{{t}}</span><button class="tagtrigger" v-if="!page" @click="chooseTags(false)">＋ 标签</button><code>{{post.URL}}</code></div><dialog ref="tagsDialog" class="tagdialog" aria-labelledby="tagTitle" @cancel="tagSaving && $event.preventDefault()">
+<h2 id="tagTitle">{{tagPublish?'发布到测试站':'编辑标签'}}</h2>
+<p class="muted">{{post.Title}}</p>
+<div class="taggroup"><button v-for="t in selected" :key="t" class="tag" @click="flipTag(t)" :aria-label="'移除 '+t">{{t}}　×</button><span v-if="!selected.length" class="muted">暂未选择标签</span></div>
+<input ref="tagBox" v-model="tagText" aria-label="搜索或新建标签" placeholder="搜索或输入新标签，按回车添加" @keydown.enter.prevent="!$event.isComposing && addTag()" maxlength="80">
+<div class="taggroup options">
+<button v-if="tagText.trim()&&!tags.concat(selected).some(t=>t.toLowerCase()===tagText.trim().toLowerCase())" class="newtag" @click="addTag">＋ 新建「{{tagText.trim()}}」</button>
+<button v-for="t in tags.filter(x=>!selected.includes(x)&&x.toLowerCase().includes(tagText.trim().toLowerCase()))" :key="t" @click="flipTag(t)"># {{t}}</button>
+</div>
+<div v-if="tagError" role="alert">{{tagError}}</div>
+<div class="flex"><button class="end" :disabled="tagSaving" @click="$refs.tagsDialog.close()">取消</button><button class="primary" :disabled="tagSaving" @click="applyTags">{{tagSaving?'处理中…':tagPublish?'确认发布':'保存标签'}}</button></div>
+</dialog>
+
+<template v-if="!page">
+<div class="editbar">
+<button @click="showMeta=!showMeta" :class="{on:showMeta}" :disabled="!front"><icon name="SlidersHorizontal"></icon>属性</button>
+<span class="end"></span>
+<button :class="{on:split}" @click="toggleSplit"><icon name="Columns2"></icon>分栏预览</button>
+<button @click="focus=!focus" :title="focus?'退出专注':'专注写作'"><icon :name="focus?'Minimize2':'Maximize2'"></icon></button>
+</div>
+<div v-show="showMeta" class="metadata"><label>文章属性 · {{post.Format}}　修改标题、日期、标签与短链</label><textarea spellcheck="false" :value="front.trimEnd()" @input="front=$event.target.value+'\n';changed()" rows="8"></textarea></div>
+<div class="format"><template v-for="g in groups"><button v-for="i in g" :aria-label="labels[i]" :title="labels[i]" @mousedown.prevent @click="tool(i)"><icon :name="i"></icon></button><span class="sep"></span></template></div>
+</template>
+<iframe v-if="page" sandbox="" :srcdoc="page"></iframe>
+<div v-show="!page" class="workspace" :class="{split}"><div id="editor"></div><div v-if="split" class="render" v-html="rendered"></div></div></article>
+
+<section v-else class="library"><div class="muted">Wish　/　HugoPanel</div><h1>{{tab}}</h1>
+<template v-if="tab==='构建记录'"><p v-for="h in history">{{h}}</p><p v-if="!history.length">暂无发布记录</p></template>
+<template v-else><input id="search" v-model="q" placeholder="搜索标题、文件名或标签"><table><tr><th>标题</th><th class="optional">标签</th><th>短链</th><th>状态</th><th class="optional">日期</th></tr>
+<tr v-for="p in filtered" role="button" tabindex="0" @keydown.enter="open(p)" @click="open(p)"><td>{{p.Title}}</td><td class="optional"><span class="tag" v-for="t in p.Tags">{{t}}</span></td><td class="mono">{{p.URL}}</td><td>{{p.Pending?'已暂存':p.Draft?'草稿':'已发布'}}</td><td class="optional muted">{{p.Date}}</td></tr></table><p v-if="!filtered.length" class="muted">暂无匹配的文章</p></template></section></main>
+<footer>HugoPanel · Hugo 0.169.0<span class="end">{{status}}</span><span v-if="post">{{count}} 字</span><span v-if="post">{{post.Format}}</span></footer></template></div></div></html>
+

@@ -1,0 +1,7 @@
+baseURL = "http://127.0.0.1:55531/"
+title = "Wish · Stockholm"
+locale = "zh-CN"
+defaultContentLanguage = "zh-cn"
+hasCJKLanguage = true
+[markup.goldmark.renderer]
+unsafe = true
