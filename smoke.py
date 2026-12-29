@@ -98,6 +98,22 @@ with tempfile.TemporaryDirectory(dir='.') as wd:
             assert os.readlink(current) == releases[-1]
             assert b'update 2' in (current / 'p/6/index.html').read_bytes()
             print('auth / reservations / save / publish / stale write / failure rollback / 3-release retention OK')
+
+            # Global tag add / list / delete end-to-end
+            res_add = req('tags/add', {'Tag': 'SmokeTag'})
+            assert res_add['tag'] == 'SmokeTag' and 'SmokeTag' in req('tags')
+            res_del = req('tags/delete', {'Tag': 'SmokeTag'})
+            assert res_del['updated'] == 0 and 'SmokeTag' not in req('tags')
+
+            tagged = dict(cur, Text=cur['Text'].replace('tags = []', 'tags = ["RemoveMe", "KeepMe"]', 1))
+            tagged = req('publish', tagged, rev=hashlib.sha256(cur['Text'].encode()).hexdigest())
+            assert 'RemoveMe' in req('tags')
+            del_used = req('tags/delete', {'Tag': 'RemoveMe'})
+            assert del_used['updated'] == 1
+            disk_md = (root / 'site/content/blog' / tagged['File']).read_text()
+            assert 'RemoveMe' not in disk_md and 'KeepMe' in disk_md
+            assert b'RemoveMe' not in (root / 'releases/current/p/6/index.html').read_bytes()
+            print('global tag add / list / cascade delete / rebuild OK')
         finally:
             proc.terminate()
             proc.wait()

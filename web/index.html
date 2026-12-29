@@ -26,10 +26,15 @@ window.panelStatus = fetch('/api/status',{method:'POST',headers:{'Content-Type':
 <button class="row" v-for="t in ['全部文章','草稿箱','构建记录']" :class="{active:!post&&tab===t&&!activeTag}" @click="go(t)"><icon :name="t==='全部文章'?'Files':t==='草稿箱'?'FilePenLine':'History'"></icon>{{t}}</button>
 <div class="sub">文件　 /　blog</div>
 <div class="tree"><button class="row" v-for="p in posts" :title="p.File" :class="{active:p.File===post?.File}" @click="open(p)"><icon name="FileText"></icon><span>{{p.Pending?'• ':''}}{{p.Title}}</span></button></div>
-<div class="sub">标签</div><button class="row" v-for="t in tags" :class="{active:!post&&tab==='全部文章'&&activeTag.toLowerCase()===t.toLowerCase()}" @click="go('全部文章','',t)">#　{{t}}</button>
+<div class="sub sub-head"><span>标签</span><button class="sub-btn" :title="showNewTag?'收起':'新建标签'" :aria-label="showNewTag?'收起新建标签':'新建标签'" @click="toggleSidebarTagInput">{{showNewTag?'×':'＋'}}</button></div>
+<form v-if="showNewTag" class="sidebar-tag-form" @submit.prevent="createGlobalTag">
+<input ref="sidebarTagInput" v-model="newGlobalTag" placeholder="新标签名" maxlength="80" :disabled="tagMutating">
+<button class="primary" type="submit" :disabled="tagMutating||!newGlobalTag.trim()">添加</button>
+</form>
+<div class="tag-item" v-for="t in tags" :key="t"><button class="row tag-filter" :class="{active:!post&&tab==='全部文章'&&activeTag.toLowerCase()===t.toLowerCase()}" @click="go('全部文章','',t)"><span>#　{{t}}</span><span class="tag-cnt" v-if="tagCount(t)">{{tagCount(t)}}</span></button><button class="tag-del" :title="'删除标签 '+t" :aria-label="'删除标签 '+t" :disabled="busy||tagMutating" @click.stop="askDeleteTag(t)">×</button></div>
 <button class="row" style="margin-top:auto" @click="logout">退出登录</button></aside>
 <header><button class="mobile" @click="expanded=true">☰</button><button @click="go('全部文章')">文章</button><span class="bold optional">/　{{post?.Title||tab}}</span><span class="end"></span><button @click="theme" title="切换明暗"><icon name="SunMoon"></icon></button><template v-if="post"><button @click="save()" :disabled="busy||!!page||conflict">暂存</button><button @click="preview" :disabled="busy">{{page?'返回编辑':busy?'处理中…':'Hugo 预览'}}</button><button class="primary" @click="chooseTags(true)" :disabled="!!page||busy||conflict">发布</button></template><button v-else class="primary" :disabled="busy" @click="create">＋ 新建文章</button></header>
-<main><article v-if="post" :class="{wide:split&&!page}"><h1>{{post.Title}}</h1><div class="flex muted tagrow">{{post.Date}}　<span class="tag" v-for="t in post.Tags">{{t}}</span><button class="tagtrigger" v-if="!page" :disabled="busy||conflict" @click="chooseTags(false)">＋ 标签</button><code>{{post.URL}}</code></div>
+<main><article v-if="post" :class="{wide:split&&!page}"><h1>{{post.Title}}</h1><div class="flex muted tagrow">{{post.Date}}　<span class="tag tag-pill" v-for="t in post.Tags" :key="t"><span>{{t}}</span><button v-if="!page" class="tag-x" :disabled="busy||tagMutating||conflict" :aria-label="'移除标签 '+t" :title="'移除 '+t" @click="quickRemoveTag(t)">×</button></span><input v-if="!page" class="inline-tag-input" v-model="inlineTag" placeholder="＋ 新标签，回车添加" maxlength="80" :disabled="busy||tagMutating||conflict" @keydown.enter.prevent="!$event.isComposing && quickAddTag()"><button class="tagtrigger" v-if="!page" :disabled="busy||tagMutating||conflict" @click="chooseTags(false)">选择标签</button><code>{{post.URL}}</code></div>
 <div v-if="conflict" class="conflict" role="alert"><span>检测到磁盘文件已被外部修改，当前草稿无法直接保存。请先复制需要保留的内容。</span><button @click="discard" :disabled="busy">放弃草稿并重新加载</button></div>
 <div v-if="authExpired" class="conflict" role="alert"><span>登录会话已失效，请复制未保存的内容后重新登录。</span><button @click="relogin">重新登录</button></div>
 <dialog ref="tagsDialog" class="tagdialog" aria-labelledby="tagTitle" @cancel="tagSaving && $event.preventDefault()">
@@ -62,6 +67,13 @@ window.panelStatus = fetch('/api/status',{method:'POST',headers:{'Content-Type':
 <template v-if="tab==='构建记录'"><p v-for="h in history">{{h}}</p><p v-if="!history.length">暂无发布记录</p></template>
 <template v-else><div v-if="activeTag" class="filterbar"><span class="tag"># {{activeTag}}</span><button @click="activeTag=''">清除标签筛选　×</button></div><input id="search" v-model="q" placeholder="搜索标题、文件名或标签"><table><tr><th>标题</th><th class="optional">标签</th><th>短链</th><th>状态</th><th class="optional">日期</th></tr>
 <tr v-for="p in filtered" role="button" tabindex="0" @keydown.enter="open(p)" @click="open(p)"><td>{{p.Title}}</td><td class="optional"><span class="tag" v-for="t in p.Tags">{{t}}</span></td><td class="mono">{{p.URL}}</td><td>{{p.Pending?'已暂存':p.Draft?'草稿':'已发布'}}</td><td class="optional muted">{{p.Date}}</td></tr></table><p v-if="!filtered.length" class="muted">暂无匹配的文章</p></template></section></main>
+<dialog ref="deleteTagDialog" class="tagdialog" aria-labelledby="deleteTagTitle" @cancel="tagMutating && $event.preventDefault()">
+<h2 id="deleteTagTitle">删除标签</h2>
+<p class="muted" v-if="pendingDeleteCount>0">确定删除「# {{pendingDeleteTag}}」？将同时从 {{pendingDeleteCount}} 篇文章中移除该标签并重新构建站点。</p>
+<p class="muted" v-else>确定删除未使用标签「# {{pendingDeleteTag}}」？</p>
+<div v-if="deleteTagError" role="alert">{{deleteTagError}}</div>
+<div class="flex"><button class="end" :disabled="tagMutating" @click="$refs.deleteTagDialog.close()">取消</button><button class="danger" :disabled="tagMutating" @click="confirmDeleteTag">{{tagMutating?'删除中…':'确认删除'}}</button></div>
+</dialog>
 <footer>Hugo 0.169.0<span class="end">{{status}}</span><span v-if="post">{{count}} 字</span><span v-if="post">{{post.Format}}</span></footer></template></div></div><script>
 ;(async()=>{
   const gate=document.getElementById('gate'), form=document.getElementById('signin')

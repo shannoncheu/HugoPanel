@@ -485,19 +485,39 @@ export function sortPosts(posts) {
   })
 }
 
-export function dedupeTags(posts) {
+export function dedupeTags(posts, savedTags = []) {
   const seen = new Set()
   const out = []
-  for (const p of posts) {
-    for (const t of p.Tags || []) {
-      const key = t.toLowerCase()
-      if (!seen.has(key)) {
-        seen.add(key)
-        out.push(t)
-      }
+  const push = t => {
+    const trimmed = String(t || '').trim()
+    if (!trimmed) return
+    const key = trimmed.toLowerCase()
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(trimmed)
     }
   }
+  for (const p of posts || []) {
+    for (const t of p.Tags || []) push(t)
+  }
+  for (const t of savedTags || []) push(t)
   return out
+}
+
+export function addTagToList(list, raw, knownTags = []) {
+  const t = String(raw || '').trim()
+  if (!t) return [...(list || [])]
+  const low = t.toLowerCase()
+  const current = [...(list || [])]
+  if (current.some(x => String(x).toLowerCase() === low)) return current
+  const canonical = [...(knownTags || []), ...current].find(x => String(x).toLowerCase() === low) || t
+  current.push(canonical)
+  return current
+}
+
+export function removeTagFromList(list, target) {
+  const low = String(target || '').toLowerCase()
+  return (list || []).filter(x => String(x).toLowerCase() !== low)
 }
 
 export function filterPosts(posts, tab, q, activeTag = '') {

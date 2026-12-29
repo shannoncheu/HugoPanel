@@ -386,3 +386,128 @@ func build(reqCtx context.Context, p Post, preview bool) (string, error) {
 	enforceDBPermissions(cfg.DataDir)
 	return "", nil
 }
+
+func buildSite(reqCtx context.Context) error {
+	ctx, cancel := context.WithTimeout(reqCtx, 30*time.Second)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("构建已取消或超时")
+	}
+	if err := checkNoSymlinkEscape(cfg.SiteDir); err != nil {
+		return fmt.Errorf("站点目录存在不安全的符号链接")
+	}
+	stageDir, err := os.MkdirTemp(cfg.ReleasesDir, ".stage-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stageDir)
+	if err := os.CopyFS(stageDir, os.DirFS(cfg.SiteDir)); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("构建已取消或超时")
+	}
+	cmd := exec.CommandContext(ctx, cfg.HugoBinary, "--gc", "--minify", "--cleanDestinationDir", "--destination", "public")
+	cmd.Dir = stageDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		log.Print(string(out))
+		return fmt.Errorf("Hugo 构建失败，请检查文章或构建日志")
+	}
+	builtPublic := filepath.Join(stageDir, "public")
+	if _, err := os.Stat(filepath.Join(builtPublic, "index.html")); err != nil {
+		return fmt.Errorf("未生成站点首页")
+	}
+	releaseName, releasePath, err := allocateReleaseDir(cfg.ReleasesDir)
+	if err != nil {
+		return err
+	}
+	if err := copyDirReadable(builtPublic, releasePath); err != nil {
+		os.RemoveAll(releasePath)
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(releasePath, "index.html")); err != nil {
+		os.RemoveAll(releasePath)
+		return fmt.Errorf("发布目录校验失败")
+	}
+
+	currentPath := filepath.Join(cfg.ReleasesDir, "current")
+	prevTarget, prevErr := os.Readlink(currentPath)
+	hadPrevCurrent := prevErr == nil
+	if prevErr != nil && !os.IsNotExist(prevErr) {
+		os.RemoveAll(releasePath)
+		return prevErr
+	}
+
+	var (
+		changedPublic    bool
+		hadPrevPublic    bool
+		prevPublicTarget string
+	)
+	rollback := func() {
+		if changedPublic {
+			if hadPrevPublic {
+				if err := atomicSwitchSymlink(cfg.PublicDir, prevPublicTarget); err != nil {
+					log.Printf("rollback public link failed: %v", err)
+				}
+			} else {
+				os.Remove(cfg.PublicDir)
+			}
+		}
+		if hadPrevCurrent {
+			if err := atomicSwitchSymlink(currentPath, prevTarget); err != nil {
+				log.Printf("rollback current link failed: %v", err)
+			}
+		} else {
+			os.Remove(currentPath)
+		}
+		os.RemoveAll(releasePath)
+	}
+
+	if err := atomicSwitchSymlink(currentPath, releaseName); err != nil {
+		rollback()
+		return err
+	}
+	if filepath.Clean(cfg.PublicDir) != filepath.Clean(currentPath) {
+		linfo, lerr := os.Lstat(cfg.PublicDir)
+		switch {
+		case os.IsNotExist(lerr):
+			linkTarget := currentPath
+			if relTarget, err := filepath.Rel(filepath.Dir(cfg.PublicDir), currentPath); err == nil {
+				linkTarget = relTarget
+			}
+			if err := atomicSwitchSymlink(cfg.PublicDir, linkTarget); err != nil {
+				rollback()
+				return err
+			}
+			changedPublic = true
+		case lerr == nil && linfo.Mode()&os.ModeSymlink != 0:
+			prevPublicTarget, _ = os.Readlink(cfg.PublicDir)
+			hadPrevPublic = true
+			linkTarget := currentPath
+			if relTarget, err := filepath.Rel(filepath.Dir(cfg.PublicDir), currentPath); err == nil {
+				linkTarget = relTarget
+			}
+			if prevPublicTarget != linkTarget {
+				if err := atomicSwitchSymlink(cfg.PublicDir, linkTarget); err != nil {
+					rollback()
+					return err
+				}
+				changedPublic = true
+			}
+		case lerr == nil:
+			log.Printf("PUBLIC_DIR %s is a non-symlink directory; leaving it untouched while RELEASES_DIR/current points to %s", cfg.PublicDir, releaseName)
+		default:
+			rollback()
+			return lerr
+		}
+	}
+	if afterReleaseSwitchHook != nil {
+		if err := afterReleaseSwitchHook(releasePath); err != nil {
+			rollback()
+			return err
+		}
+	}
+	pruneOldReleases(cfg.ReleasesDir, keepReleases)
+	enforceDBPermissions(cfg.DataDir)
+	return nil
+}

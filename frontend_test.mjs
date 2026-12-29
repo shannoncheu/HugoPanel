@@ -10,7 +10,9 @@ import {
   sanitizePreviewDoc,
   sortPosts,
   dedupeTags,
-  filterPosts
+  filterPosts,
+  addTagToList,
+  removeTagFromList
 } from './editor.js'
 
 test('splitFrontmatter and assembleBody handle no trailing newline after delimiter', () => {
@@ -231,4 +233,17 @@ test('sanitizePreviewDoc removes blocked tags, event handlers, dangerous URLs, a
   assert.equal(pngDataImg.getAttr('style'), undefined)
 
   assert.equal(exprP.getAttr('style'), undefined)
+})
+
+test('dedupeTags merges saved tags, and addTagToList/removeTagFromList work case-insensitively', () => {
+  const posts = [
+    { Tags: ['Hugo', 'Go'] },
+    { Tags: ['hugo'] }
+  ]
+  assert.deepEqual(dedupeTags(posts, ['go', 'VPS', '']), ['Hugo', 'Go', 'VPS'])
+  assert.deepEqual(addTagToList(['Go'], 'vps', ['VPS']), ['Go', 'VPS'])
+  assert.deepEqual(addTagToList(['Go'], 'go', ['Go']), ['Go'])
+  assert.deepEqual(addTagToList(['Go'], '   ', []), ['Go'])
+  assert.deepEqual(removeTagFromList(['Go', 'VPS'], 'vps'), ['Go'])
+  assert.deepEqual(removeTagFromList(['Go', 'VPS'], 'missing'), ['Go', 'VPS'])
 })

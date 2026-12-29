@@ -49,6 +49,7 @@ type Post struct {
 type Input struct {
 	Post
 	Password string
+	Tag      string
 }
 
 func digest(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
@@ -372,10 +373,12 @@ func api(w http.ResponseWriter, r *http.Request) {
 			token = csrf
 		}
 		var posts []Post
+		var st []string
 		if auth {
 			posts, _ = list()
+			st, _ = savedTags()
 		}
-		reply(map[string]any{"setup": setup, "token": token, "posts": posts})
+		reply(map[string]any{"setup": setup, "token": token, "posts": posts, "tags": st})
 		return
 	case "/api/login":
 		if time.Now().Before(retry) {
@@ -432,6 +435,27 @@ func api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reply(ps)
+	case "/api/tags":
+		ts, e := handleTagsList()
+		if e != nil {
+			bad(500, "读取标签失败")
+			return
+		}
+		reply(ts)
+	case "/api/tags/add":
+		res, code, e := handleTagsAdd(x.Tag)
+		if e != nil {
+			bad(code, e.Error())
+			return
+		}
+		reply(res)
+	case "/api/tags/delete":
+		res, code, e := handleTagsDelete(r.Context(), x.Tag)
+		if e != nil {
+			bad(code, e.Error())
+			return
+		}
+		reply(res)
 	case "/api/history":
 		rows, e := db.Query("SELECT msg FROM history ORDER BY rowid DESC LIMIT 30")
 		if e != nil {
@@ -607,6 +631,7 @@ func main() {
 	}
 	bgCtx, stopBg := context.WithCancel(context.Background())
 	defer stopBg()
+	initTags()
 	initSessions(bgCtx)
 	enforceDBPermissions(cfg.DataDir)
 	staticHandler(http.DefaultServeMux)

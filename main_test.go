@@ -77,6 +77,7 @@ func setupTestEnv(t *testing.T) (string, func()) {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	initTags()
 	initSessions(ctx)
 	enforceDBPermissions(dataDir)
 	return tmp, func() {
@@ -401,5 +402,103 @@ func TestCleanupStagesCleansOnlyTemps(t *testing.T) {
 	}
 	if _, err := os.Stat(relDir); err != nil {
 		t.Fatalf("expected release dir preserved, got err=%v", err)
+	}
+}
+
+func TestRewriteFrontmatterTags(t *testing.T) {
+	// TOML multiline
+	tomlIn := "+++\ntitle = \"A\"\ntags = [\n  \"go\", # keep [1]\n  \"hugo\",\n]\n+++\nBody\n"
+	tomlOut, err := rewriteFrontmatterTags(tomlIn, []string{"hugo"})
+	if err != nil {
+		t.Fatalf("toml rewrite failed: %v", err)
+	}
+	if !strings.Contains(tomlOut, `tags = ["hugo"]`) || !strings.HasSuffix(tomlOut, "\n+++\nBody\n") {
+		t.Fatalf("unexpected toml output: %q", tomlOut)
+	}
+
+	// YAML block list with comments
+	yamlIn := "---\ntitle: B\ntags:\n  - Go\n  # note\n  - VPS\n---\nHello\n"
+	yamlOut, err := rewriteFrontmatterTags(yamlIn, []string{"VPS"})
+	if err != nil {
+		t.Fatalf("yaml rewrite failed: %v", err)
+	}
+	if !strings.Contains(yamlOut, `tags: ["VPS"]`) || !strings.HasSuffix(yamlOut, "\n---\nHello\n") {
+		t.Fatalf("unexpected yaml output: %q", yamlOut)
+	}
+
+	// Missing tags + CRLF + BOM
+	crlfIn := "\xef\xbb\xbf+++\r\ntitle = \"C\"\r\n+++\r\nLine1\r\nLine2"
+	crlfOut, err := rewriteFrontmatterTags(crlfIn, []string{})
+	if err != nil {
+		t.Fatalf("crlf rewrite failed: %v", err)
+	}
+	if !strings.HasPrefix(crlfOut, "\xef\xbb\xbf+++\r\ntags = []\r\ntitle = \"C\"\r\n+++\r\nLine1\r\nLine2") {
+		t.Fatalf("unexpected crlf output: %q", crlfOut)
+	}
+}
+
+func TestTagAddAndDeleteAPI(t *testing.T) {
+	_, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	rec, out := apiCall(t, "login", map[string]string{"Password": "validpass123"}, nil, "", "")
+	if rec.Code != 200 {
+		t.Fatalf("login failed: %d %v", rec.Code, out)
+	}
+	cookie := rec.Result().Cookies()[0]
+	csrf := out["token"].(string)
+
+	// Invalid tags rejected
+	rec, _ = apiCall(t, "tags/add", map[string]string{"Tag": "   "}, cookie, csrf, "")
+	if rec.Code != 400 {
+		t.Fatalf("expected 400 for blank tag, got %d", rec.Code)
+	}
+
+	// Add unused tag + dedupe
+	rec, add1 := apiCall(t, "tags/add", map[string]string{"Tag": "VPS"}, cookie, csrf, "")
+	if rec.Code != 200 || add1["existed"] != false || add1["tag"] != "VPS" {
+		t.Fatalf("add VPS failed: %d %v", rec.Code, add1)
+	}
+	rec, add2 := apiCall(t, "tags/add", map[string]string{"Tag": "vps"}, cookie, csrf, "")
+	if rec.Code != 200 || add2["existed"] != true || add2["tag"] != "VPS" {
+		t.Fatalf("dedupe vps failed: %d %v", rec.Code, add2)
+	}
+
+	// Prepare TOML disk post, YAML disk post, and pending draft sharing tag "Go"
+	tomlPost := "+++\ntitle = \"Toml\"\nurl = \"/p/1/\"\ntags = [\"Go\", \"De\"]\n+++\nOne"
+	yamlPost := "---\ntitle: Yaml\nurl: /p/2/\ntags:\n  - go\n  - HK\n---\nTwo"
+	if err := os.WriteFile("site/content/blog/t.md", []byte(tomlPost), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("site/content/blog/y.md", []byte(yamlPost), 0644); err != nil {
+		t.Fatal(err)
+	}
+	draftText := yamlPost + "\nDraft edit"
+	if _, err := db.Exec("INSERT INTO drafts VALUES(?,?,?)", "y.md", draftText, digest([]byte(yamlPost))); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete unused tag "VPS"
+	rec, delUnused := apiCall(t, "tags/delete", map[string]string{"Tag": "VPS"}, cookie, csrf, "")
+	if rec.Code != 200 || delUnused["updated"].(float64) != 0 {
+		t.Fatalf("delete unused tag failed: %d %v", rec.Code, delUnused)
+	}
+
+	// Delete tag "go" across TOML, YAML, and draft (must not leave Conflict=true)
+	rec, delGo := apiCall(t, "tags/delete", map[string]string{"Tag": "go"}, cookie, csrf, "")
+	if rec.Code != 200 || delGo["updated"].(float64) != 2 {
+		t.Fatalf("delete go failed: %d %v", rec.Code, delGo)
+	}
+	tb, _ := os.ReadFile("site/content/blog/t.md")
+	if strings.Contains(strings.ToLower(string(tb)), `"go"`) || !strings.Contains(string(tb), `"De"`) {
+		t.Fatalf("unexpected t.md after delete: %q", string(tb))
+	}
+	yb, _ := os.ReadFile("site/content/blog/y.md")
+	if strings.Contains(strings.ToLower(string(yb)), "go") || !strings.Contains(string(yb), "HK") {
+		t.Fatalf("unexpected y.md after delete: %q", string(yb))
+	}
+	yp, err := load("y.md")
+	if err != nil || yp.Conflict || !yp.Pending || len(yp.Tags) != 1 || yp.Tags[0] != "HK" {
+		t.Fatalf("unexpected draft state after delete: %+v err=%v", yp, err)
 	}
 }
