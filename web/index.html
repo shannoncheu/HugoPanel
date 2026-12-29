@@ -52,7 +52,7 @@ window.panelStatus = fetch('/api/status',{method:'POST',headers:{'Content-Type':
 <div v-show="showMeta" class="metadata"><label>文章属性 · {{post.Format}}　修改标题、日期、标签与短链</label><textarea spellcheck="false" :value="front.trimEnd()" @input="front=$event.target.value+'\n';changed()" rows="8"></textarea></div>
 <div class="format"><template v-for="g in groups"><button v-for="i in g" :aria-label="labels[i]" :title="labels[i]" @mousedown.prevent @click="tool(i)"><icon :name="i"></icon></button><span class="sep"></span></template></div>
 </template>
-<iframe v-if="page" class="preview-frame" :class="{ready:previewReady}" @load="previewReady=true" sandbox="" :srcdoc="page"></iframe>
+<div v-if="page" class="preview-html" v-html="page"></div>
 <div v-show="!page" class="workspace" :class="{split}"><div id="editor"></div><div v-if="split" class="render" v-html="rendered"></div></div></article>
 
 <section v-else class="library"><h1>{{tab}}</h1>
