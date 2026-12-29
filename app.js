@@ -108,15 +108,17 @@ view.dispatch({changes:{from,to,insert},selection:{anchor,head},scrollIntoView:t
 }
 
 const app=createApp({
-data:()=>({...initial(),posts:[],token:'',ready:false,setup:false,pass:'',post:null,status:'',err:'',page:'',tab:'全部文章',q:'',expanded:false,busy:false,history:[]}),
+data:()=>({...initial(),posts:[],token:'',post:null,status:'',err:'',page:'',tab:'全部文章',q:'',expanded:false,busy:false,history:[]}),
 computed:{
 tags(){return [...new Set(this.posts.flatMap(p=>p.Tags||[]))]},
 filtered(){return this.posts.filter(p=>(this.tab!=='草稿箱'||p.Pending||p.Draft)&&[p.Title,p.File,...p.Tags||[]].join(' ').toLowerCase().includes(this.q.toLowerCase()))}
 },
 async mounted(){
-document.body.classList.toggle('dark',localStorage.dark==='true')
-let s=await window.wishReady||await this.api('status');if(!s)return
-this.ready=true;this.setup=s.setup;this.token=s.token;if(this.token){if(s.posts)this.posts=sortPosts(s.posts);else await this.refresh()}
+const s=window.panelStatus
+delete window.panelStatus
+this.token=s.token
+if(s.posts)this.posts=sortPosts(s.posts)
+else await this.refresh()
 window.addEventListener('keydown',e=>{if(this.$refs.tagsDialog?.open)return;if((e.metaKey||e.ctrlKey)&&this.token){if(this.post&&!this.page&&['b','i'].includes(e.key)){e.preventDefault();this.tool(e.key==='b'?'Bold':'Italic')}if(e.key==='s'){e.preventDefault();this.save()}if(e.key==='k'){e.preventDefault();this.search()}}})
 window.onbeforeunload=e=>{if(this.dirty()){e.preventDefault();e.returnValue=''}}
 },
@@ -124,7 +126,7 @@ methods:{...actions,
 theme(){localStorage.dark=document.body.classList.toggle('dark')},
 async api(path,body={},rev=''){
 try{let r=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF':this.token,'X-Revision':rev},body:JSON.stringify(body)});let v=await r.json();if(!r.ok)throw Error(v.error);this.err='';return v}catch(e){this.err=e.message;return null}},
-async login(){let r=await this.api('login',{Password:this.pass});if(r){this.token=r.token;this.pass='';this.setup=false;await this.refresh()}},
+
 async logout(){if(await this.save()&&await this.api('logout'))location.reload()},
 async refresh(){let ps=await this.api('list');if(ps)this.posts=ps.sort((a,b)=>b.Date.localeCompare(a.Date))},
 async go(t,q=''){if(this.busy||!await this.save())return;view?.destroy();view=null;this.post=null;this.focus=false;this.page='';this.status='';this.expanded=false;this.tab=t;this.q=q;if(t==='构建记录')this.history=await this.api('history')||[]},

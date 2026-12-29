@@ -1,4 +1,4 @@
-# HugoPanel · Wish
+# 아기고양이
 
 面向个人 Hugo 博客的 Markdown 编辑器，使用 Go、Vue、CodeMirror、SQLite 和 Hugo Extended 0.169.0。支持文章暂存、标签、预览、构建和 30 天登录会话。当前版本用于 Linux amd64 测试环境，仅支持回环地址和 SSH 隧道。
 
