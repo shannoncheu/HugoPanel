@@ -16,6 +16,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/crypto/bcrypt"
+	"io"
 	"io/fs"
 	"log"
 	"math"
@@ -37,6 +38,14 @@ import (
 var assets embed.FS
 var db *sql.DB
 var mu sync.Mutex
+var loginSem = make(chan struct{}, 2)
+var previewSem = make(chan struct{}, 2)
+var gzipPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
 
 var retry time.Time
 var failed int
@@ -52,6 +61,8 @@ type Input struct {
 	Post
 	Password string
 	Tag      string
+	NewTag   string
+	Release  string
 }
 
 func digest(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
@@ -155,6 +166,114 @@ func meta(p *Post) error {
 	return nil
 }
 
+type cachedMD struct {
+	text      string
+	digest    string
+	title     string
+	url       string
+	date      string
+	rawDate   string
+	format    string
+	tags      []string
+	draft     bool
+	badMeta   bool
+	size      int64
+	modTime   time.Time
+	ino       uint64
+	ctimeSec  int64
+	ctimeNsec int64
+}
+
+const mdCacheMax = 4096
+
+var (
+	mdCacheMu sync.RWMutex
+	mdCache   = map[string]cachedMD{}
+)
+
+func clearMDCache() {
+	mdCacheMu.Lock()
+	mdCache = map[string]cachedMD{}
+	mdCacheMu.Unlock()
+}
+
+func invalidateMDCache(path string) {
+	clean := filepath.Clean(path)
+	mdCacheMu.Lock()
+	delete(mdCache, clean)
+	mdCacheMu.Unlock()
+}
+
+func cloneCachedMD(c cachedMD) cachedMD {
+	if c.tags != nil {
+		c.tags = append([]string(nil), c.tags...)
+	}
+	return c
+}
+
+func statIdentity(info os.FileInfo) (ino uint64, ctimeSec, ctimeNsec int64, ok bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	return st.Ino, int64(st.Ctim.Sec), int64(st.Ctim.Nsec), true
+}
+
+func readCachedMD(path string) (cachedMD, error) {
+	clean := filepath.Clean(path)
+	info, err := os.Stat(clean)
+	if err != nil {
+		invalidateMDCache(clean)
+		return cachedMD{}, err
+	}
+	size := info.Size()
+	modTime := info.ModTime()
+	ino, csec, cnsec, hasStat := statIdentity(info)
+
+	if hasStat {
+		mdCacheMu.RLock()
+		entry, ok := mdCache[clean]
+		mdCacheMu.RUnlock()
+		if ok && entry.size == size && entry.modTime.Equal(modTime) && entry.ino == ino && entry.ctimeSec == csec && entry.ctimeNsec == cnsec {
+			return cloneCachedMD(entry), nil
+		}
+	}
+
+	b, err := os.ReadFile(clean)
+	if err != nil {
+		invalidateMDCache(clean)
+		return cachedMD{}, err
+	}
+	tmp := Post{Text: string(b)}
+	badMeta := meta(&tmp) != nil
+	entry := cachedMD{
+		text:      tmp.Text,
+		digest:    digest(b),
+		title:     tmp.Title,
+		url:       tmp.URL,
+		date:      tmp.Date,
+		rawDate:   tmp.RawDate,
+		format:    tmp.Format,
+		tags:      append([]string(nil), tmp.Tags...),
+		draft:     tmp.Draft,
+		badMeta:   badMeta,
+		size:      size,
+		modTime:   modTime,
+		ino:       ino,
+		ctimeSec:  csec,
+		ctimeNsec: cnsec,
+	}
+	if hasStat {
+		mdCacheMu.Lock()
+		if len(mdCache) >= mdCacheMax {
+			mdCache = map[string]cachedMD{}
+		}
+		mdCache[clean] = entry
+		mdCacheMu.Unlock()
+	}
+	return cloneCachedMD(entry), nil
+}
+
 type draftRow struct {
 	body string
 	base string
@@ -227,24 +346,40 @@ func loadWithDraft(siteReal, blogReal, file string, dm map[string]draftRow) (Pos
 	if !isSubpath(blogReal, target) {
 		return p, fmt.Errorf("路径越界")
 	}
-	b, readErr := os.ReadFile(target)
+	cached, readErr := readCachedMD(target)
 	if readErr != nil && !os.IsNotExist(readErr) {
 		return p, readErr
 	}
-	diskBase := digest(b)
-	p.Text = string(b)
-	p.Base = diskBase
+	diskBase := digest(nil)
+	if readErr == nil {
+		diskBase = cached.digest
+	}
 	if dr, ok := dm[file]; ok {
 		p.Text = dr.body
 		p.Base = dr.base
 		p.Pending = true
 		p.Conflict = dr.base != diskBase
-	} else if readErr != nil {
+		if meta(&p) != nil {
+			p.Title = file
+			p.BadMeta = true
+		}
+		return p, nil
+	}
+	if readErr != nil {
 		return p, readErr
 	}
-	if meta(&p) != nil {
+	p.Text = cached.text
+	p.Base = diskBase
+	p.Title = cached.title
+	p.URL = cached.url
+	p.Date = cached.date
+	p.RawDate = cached.rawDate
+	p.Format = cached.format
+	p.Tags = cached.tags
+	p.Draft = cached.draft
+	p.BadMeta = cached.badMeta
+	if p.BadMeta {
 		p.Title = file
-		p.BadMeta = true
 	}
 	return p, nil
 }
@@ -350,13 +485,12 @@ func next() (int, error) {
 		if !d.Type().IsRegular() || !strings.HasSuffix(path, ".md") {
 			return nil
 		}
-		b, e := os.ReadFile(path)
-		if e != nil {
-			return e
+		cached, err := readCachedMD(path)
+		if err != nil {
+			return err
 		}
-		p := Post{Text: string(b)}
-		if meta(&p) == nil {
-			scan(p.URL)
+		if !cached.badMeta {
+			scan(cached.url)
 		}
 		return nil
 	})
@@ -412,12 +546,11 @@ func urlConflict(file, targetURL string) (bool, error) {
 		if filepath.Clean(rel) == targetRel {
 			return nil
 		}
-		b, err := os.ReadFile(path)
+		cached, err := readCachedMD(path)
 		if err != nil {
 			return err
 		}
-		q := Post{Text: string(b)}
-		if meta(&q) == nil && q.URL == targetURL {
+		if !cached.badMeta && cached.url == targetURL {
 			conflict = true
 		}
 		return nil
@@ -451,7 +584,9 @@ func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"error":"序列化失败"}`))
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte(`{"error":"序列化失败"}`))
+		}
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -459,14 +594,22 @@ func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
 	body := raw
 	if len(raw) >= 512 && acceptsGzip(r.Header.Get("Accept-Encoding")) {
 		var buf bytes.Buffer
-		zw := gzip.NewWriter(&buf)
-		if _, err := zw.Write(raw); err == nil && zw.Close() == nil {
+		zw := gzipPool.Get().(*gzip.Writer)
+		zw.Reset(&buf)
+		_, werr := zw.Write(raw)
+		cerr := zw.Close()
+		zw.Reset(io.Discard)
+		gzipPool.Put(zw)
+		if werr == nil && cerr == nil {
 			body = buf.Bytes()
 			w.Header().Set("Content-Encoding", "gzip")
 		}
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return
+	}
 	_, _ = w.Write(body)
 }
 
@@ -475,7 +618,17 @@ func api(w http.ResponseWriter, r *http.Request) {
 	reply := func(v any) { writeJSON(w, r, http.StatusOK, v) }
 	bad := func(status int, s string) { writeJSON(w, r, status, map[string]string{"error": s}) }
 	if r.URL.Path == "/api/health" {
-		reply(true)
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodPost:
+			reply(true)
+		default:
+			w.Header().Set("Allow", "GET, HEAD, POST")
+			bad(http.StatusMethodNotAllowed, "不允许的请求方法")
+		}
+		return
+	}
+	if r.URL.Path == "/api/upload" {
+		handleUpload(w, r)
 		return
 	}
 	if err := verifyRequest(r, cfg); err != nil {
@@ -489,6 +642,13 @@ func api(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.URL.Path == "/api/login" {
+		select {
+		case loginSem <- struct{}{}:
+			defer func() { <-loginSem }()
+		default:
+			bad(429, "请稍后重试")
+			return
+		}
 		mu.Lock()
 		if time.Now().Before(retry) {
 			mu.Unlock()
@@ -565,10 +725,26 @@ func api(w http.ResponseWriter, r *http.Request) {
 			bad(500, "登录会话保存失败")
 			return
 		}
-		posts, _ := list()
-		st, _ := savedTags()
-		reply(map[string]any{"token": csrf, "posts": posts, "tags": st})
+		posts, err := list()
+		if err != nil {
+			log.Printf("login list failed: %v", err)
+		}
+		st, err := savedTags()
+		if err != nil {
+			log.Printf("login savedTags failed: %v", err)
+		}
+		reply(map[string]any{"token": csrf, "posts": posts, "tags": st, "publicURL": cfg.PublicURL})
 		return
+	}
+
+	if r.URL.Path == "/api/preview" {
+		select {
+		case previewSem <- struct{}{}:
+			defer func() { <-previewSem }()
+		default:
+			bad(429, "预览请求过多，请稍后重试")
+			return
+		}
 	}
 
 	mu.Lock()
@@ -597,16 +773,25 @@ func api(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/status":
 		token := ""
+		pub := ""
 		if auth {
 			token = csrf
+			pub = cfg.PublicURL
 		}
 		var posts []Post
 		var st []string
 		if auth {
-			posts, _ = list()
-			st, _ = savedTags()
+			var err error
+			posts, err = list()
+			if err != nil {
+				log.Printf("status list failed: %v", err)
+			}
+			st, err = savedTags()
+			if err != nil {
+				log.Printf("status savedTags failed: %v", err)
+			}
 		}
-		reply(map[string]any{"setup": setup, "token": token, "posts": posts, "tags": st})
+		reply(map[string]any{"setup": setup, "token": token, "posts": posts, "tags": st, "publicURL": pub})
 		return
 	}
 	if !auth || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF")), []byte(csrf)) != 1 {
@@ -642,6 +827,13 @@ func api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reply(res)
+	case "/api/tags/rename":
+		res, code, e := handleTagsRename(r.Context(), x.Tag, x.NewTag)
+		if e != nil {
+			bad(code, e.Error())
+			return
+		}
+		reply(res)
 	case "/api/tags/delete":
 		res, code, e := handleTagsDelete(r.Context(), x.Tag)
 		if e != nil {
@@ -649,23 +841,40 @@ func api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reply(res)
-	case "/api/history":
-		rows, e := db.Query("SELECT msg FROM history ORDER BY rowid DESC LIMIT 30")
+	case "/api/releases":
+		rs, e := listReleaseInfos(cfg.ReleasesDir)
 		if e != nil {
-			bad(500, "读取失败")
+			bad(500, "读取发布版本失败")
 			return
 		}
-		defer rows.Close()
-		h := []string{}
-		for rows.Next() {
-			var s string
-			if e = rows.Scan(&s); e != nil {
-				bad(500, "读取失败")
-				return
+		reply(rs)
+	case "/api/rollback":
+		if e := rollbackRelease(cfg.ReleasesDir, x.Release, cfg.PublicDir); e != nil {
+			code := 400
+			if strings.Contains(e.Error(), "失败") {
+				code = 500
 			}
-			h = append(h, s)
+			bad(code, e.Error())
+			return
 		}
-		if e = rows.Err(); e != nil {
+		if histErr := recordHistory(db, time.Now().Format("2006-01-02 15:04")+" · 回滚至 "+x.Release+" · 已回滚"); histErr != nil {
+			log.Printf("record history failed: %v", histErr)
+		}
+		enforceDBPermissions(cfg.DataDir)
+		rs, e := listReleaseInfos(cfg.ReleasesDir)
+		if e != nil {
+			bad(500, "读取发布版本失败")
+			return
+		}
+		hist, e := loadHistory()
+		if e != nil {
+			bad(500, "读取构建记录失败")
+			return
+		}
+		reply(map[string]any{"releases": rs, "history": hist})
+	case "/api/history":
+		h, e := loadHistory()
+		if e != nil {
 			bad(500, "读取失败")
 			return
 		}
@@ -718,6 +927,91 @@ func api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reply(p)
+	case "/api/delete":
+		if !valid.MatchString(x.File) || x.File == "_index.md" {
+			bad(400, "路径无效")
+			return
+		}
+		p, e := load(x.File)
+		if e != nil {
+			bad(404, "文章不存在")
+			return
+		}
+		blogPath, e := safeBlogPath(cfg.SiteDir, x.File)
+		if e != nil {
+			bad(400, "路径无效")
+			return
+		}
+		b, diskErr := os.ReadFile(blogPath)
+		if (diskErr != nil && !os.IsNotExist(diskErr)) || digest(b) != x.Base || p.Base != x.Base || r.Header.Get("X-Revision") != digest([]byte(p.Text)) {
+			bad(409, "内容已变化，请复制当前内容后重新加载")
+			return
+		}
+		title := p.Title
+		if title == "" {
+			title = x.File
+		}
+		if os.IsNotExist(diskErr) {
+			if _, e := db.Exec("DELETE FROM drafts WHERE file=?", x.File); e != nil {
+				bad(500, "删除草稿失败")
+				return
+			}
+			enforceDBPermissions(cfg.DataDir)
+			reply(map[string]any{"deleted": true, "file": x.File})
+			return
+		}
+		dbFailed := false
+		commitDB := func() error {
+			tx, err := db.Begin()
+			if err != nil {
+				dbFailed = true
+				return fmt.Errorf("更新数据库失败")
+			}
+			defer tx.Rollback()
+			if _, err := tx.Exec("DELETE FROM drafts WHERE file=?", x.File); err != nil {
+				dbFailed = true
+				return fmt.Errorf("删除草稿记录失败")
+			}
+			msg := time.Now().Format("2006-01-02 15:04") + " · " + title + " · 已删除"
+			if err := recordHistory(tx, msg); err != nil {
+				dbFailed = true
+				return fmt.Errorf("记录构建历史失败")
+			}
+			if err := tx.Commit(); err != nil {
+				dbFailed = true
+				return fmt.Errorf("提交删除失败")
+			}
+			return nil
+		}
+		change := []diskFileChange{{
+			file:     x.File,
+			dest:     blogPath,
+			oldBytes: b,
+			remove:   true,
+		}}
+		if cfg.HugoBinary != "" {
+			if err := publishStagedChanges(r.Context(), change, commitDB); err != nil {
+				code := 422
+				if dbFailed {
+					code = 500
+				}
+				bad(code, err.Error())
+				return
+			}
+		} else {
+			if err := os.Remove(blogPath); err != nil && !os.IsNotExist(err) {
+				bad(500, "删除文章失败")
+				return
+			}
+			invalidateMDCache(blogPath)
+			if err := commitDB(); err != nil {
+				_ = atomicWriteFile(blogPath, b, 0644)
+				bad(500, err.Error())
+				return
+			}
+			enforceDBPermissions(cfg.DataDir)
+		}
+		reply(map[string]any{"deleted": true, "file": x.File})
 	case "/api/save", "/api/preview", "/api/publish":
 		if !valid.MatchString(x.File) || x.File == "_index.md" {
 			bad(400, "路径无效")
@@ -816,6 +1110,26 @@ func api(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func loadHistory() ([]string, error) {
+	rows, e := db.Query("SELECT msg FROM history ORDER BY rowid DESC LIMIT 30")
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	h := []string{}
+	for rows.Next() {
+		var s string
+		if e = rows.Scan(&s); e != nil {
+			return nil, e
+		}
+		h = append(h, s)
+	}
+	if e = rows.Err(); e != nil {
+		return nil, e
+	}
+	return h, nil
+}
+
 func main() {
 	loaded, err := loadConfig()
 	if err != nil {
@@ -844,6 +1158,7 @@ func main() {
 	initSessions(bgCtx)
 	enforceDBPermissions(cfg.DataDir)
 	staticHandler(http.DefaultServeMux)
+	http.HandleFunc("/images/", serveSiteImages)
 	http.HandleFunc("/api/", api)
 	srv := &http.Server{
 		Addr:              cfg.Bind + ":" + cfg.Port,

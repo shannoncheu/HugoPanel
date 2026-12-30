@@ -4,8 +4,8 @@ WORKDIR /src
 COPY package.json package-lock.json ./
 RUN --mount=type=secret,id=extra_ca,target=/run/secrets/extra_ca \
     if [ -s /run/secrets/extra_ca ]; then NODE_EXTRA_CA_CERTS=/run/secrets/extra_ca npm ci --no-audit --no-fund; else npm ci --no-audit --no-fund; fi
-COPY app.js editor.js frontend_test.mjs ./
-RUN node frontend_test.mjs && node_modules/.bin/esbuild app.js --bundle --minify --define:__VUE_OPTIONS_API__=true --define:__VUE_PROD_DEVTOOLS__=false --define:__VUE_PROD_HYDRATION_MISMATCH_DETAILS__=false --outfile=/out/app.js
+COPY app.js editor.js cm.js md.js frontend_test.mjs ./
+RUN node frontend_test.mjs && node_modules/.bin/esbuild app.js --bundle --minify --splitting --format=esm --chunk-names=chunk-[hash] --entry-names=[name] --define:__VUE_OPTIONS_API__=true --define:__VUE_PROD_DEVTOOLS__=false --define:__VUE_PROD_HYDRATION_MISMATCH_DETAILS__=false --outdir=/out
 
 FROM golang:1.27.5-trixie AS build
 WORKDIR /src
@@ -36,7 +36,7 @@ RUN --mount=type=secret,id=extra_ca,target=/run/secrets/extra_ca \
     SSL_CERT_FILE="$CA_FILE" go mod download && SSL_CERT_FILE="$CA_FILE" go mod verify
 COPY *.go *.py ./
 COPY web/index.html web/style.css ./web/
-COPY --from=frontend /out/app.js ./web/app.js
+COPY --from=frontend /out/ ./web/
 COPY testdata ./testdata
 RUN CGO_ENABLED=0 go test -mod=readonly ./... && CGO_ENABLED=0 go build -mod=readonly -trimpath -o wish . && python3 session_test.py && python3 smoke.py
 

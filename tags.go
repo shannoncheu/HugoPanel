@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -634,9 +635,24 @@ func handleTagsDelete(ctx context.Context, rawTag string) (map[string]any, int, 
 	if err != nil {
 		return nil, 500, fmt.Errorf("读取文章失败")
 	}
-	dm, err := loadDraftMap()
+	siteReal, err := filepath.EvalSymlinks(cfg.SiteDir)
 	if err != nil {
-		return nil, 500, fmt.Errorf("读取草稿失败")
+		return nil, 500, fmt.Errorf("读取站点目录失败")
+	}
+	siteReal = filepath.Clean(siteReal)
+	blogReal, err := validatePathWithinBase(siteReal, filepath.Join(siteReal, "content", "blog"), true, true)
+	if err != nil {
+		return nil, 500, fmt.Errorf("读取文章目录失败")
+	}
+	var dm map[string]draftRow
+	for _, p := range posts {
+		if p.Pending {
+			dm, err = loadDraftMap()
+			if err != nil {
+				return nil, 500, fmt.Errorf("读取草稿失败")
+			}
+			break
+		}
 	}
 
 	type draftChange struct {
@@ -652,14 +668,39 @@ func handleTagsDelete(ctx context.Context, rawTag string) (map[string]any, int, 
 	updatedFiles := map[string]bool{}
 
 	for _, p := range posts {
-		dest, err := safeBlogPath(cfg.SiteDir, p.File)
-		if err != nil {
+		if !p.Pending && !containsTag(p.Tags, low) {
 			continue
 		}
-		diskBytes, diskErr := os.ReadFile(dest)
-		diskExists := diskErr == nil
-		if diskErr != nil && !os.IsNotExist(diskErr) {
+		if !valid.MatchString(p.File) || p.File == "_index.md" {
+			continue
+		}
+		dest := filepath.Join(blogReal, p.File)
+		if linfo, lerr := os.Lstat(dest); lerr == nil {
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				resolved, rerr := resolveSymlinkTarget(dest)
+				if rerr != nil || !isSubpath(siteReal, resolved) {
+					continue
+				}
+			}
+		} else if !os.IsNotExist(lerr) {
 			return nil, 500, fmt.Errorf("读取文章失败: %s", p.File)
+		}
+		if !isSubpath(blogReal, dest) {
+			continue
+		}
+
+		var diskBytes []byte
+		var diskExists bool
+		if !p.Pending {
+			diskBytes = []byte(p.Text)
+			diskExists = true
+		} else {
+			var diskErr error
+			diskBytes, diskErr = os.ReadFile(dest)
+			diskExists = diskErr == nil
+			if diskErr != nil && !os.IsNotExist(diskErr) {
+				return nil, 500, fmt.Errorf("读取文章失败: %s", p.File)
+			}
 		}
 		if diskExists {
 			dp := Post{Text: string(diskBytes)}
@@ -680,6 +721,9 @@ func handleTagsDelete(ctx context.Context, rawTag string) (map[string]any, int, 
 			}
 		}
 
+		if !p.Pending {
+			continue
+		}
 		dr, hasDraft := dm[p.File]
 		if !hasDraft {
 			continue
@@ -791,3 +835,274 @@ func handleTagsDelete(ctx context.Context, rawTag string) (map[string]any, int, 
 	}
 	return map[string]any{"posts": updatedPosts, "tags": st, "updated": len(updatedFiles)}, 200, nil
 }
+
+func replaceTagInList(tags []string, oldLow, newTag string) []string {
+	newLow := strings.ToLower(newTag)
+	seen := make(map[string]bool, len(tags))
+	out := make([]string, 0, len(tags))
+	for _, t := range tags {
+		trimmed := strings.TrimSpace(t)
+		if trimmed == "" {
+			continue
+		}
+		k := strings.ToLower(trimmed)
+		if k == oldLow {
+			trimmed = newTag
+			k = newLow
+		}
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func handleTagsRename(ctx context.Context, rawOld, rawNew string) (map[string]any, int, error) {
+	oldTag, err := validateTagName(rawOld)
+	if err != nil {
+		return nil, 400, err
+	}
+	newTag, err := validateTagName(rawNew)
+	if err != nil {
+		return nil, 400, err
+	}
+	if oldTag == newTag {
+		return nil, 400, fmt.Errorf("新旧标签名称相同")
+	}
+	oldLow := strings.ToLower(oldTag)
+	newLow := strings.ToLower(newTag)
+
+	posts, err := list()
+	if err != nil {
+		return nil, 500, fmt.Errorf("读取文章失败")
+	}
+	siteReal, err := filepath.EvalSymlinks(cfg.SiteDir)
+	if err != nil {
+		return nil, 500, fmt.Errorf("读取站点目录失败")
+	}
+	siteReal = filepath.Clean(siteReal)
+	blogReal, err := validatePathWithinBase(siteReal, filepath.Join(siteReal, "content", "blog"), true, true)
+	if err != nil {
+		return nil, 500, fmt.Errorf("读取文章目录失败")
+	}
+	var dm map[string]draftRow
+	for _, p := range posts {
+		if p.Pending {
+			dm, err = loadDraftMap()
+			if err != nil {
+				return nil, 500, fmt.Errorf("读取草稿失败")
+			}
+			break
+		}
+	}
+
+	type draftChange struct {
+		file     string
+		newBody  string
+		newBase  string
+		sameDisk bool
+	}
+
+	var diskChanges []diskFileChange
+	diskNewBase := map[string]string{}
+	var draftChanges []draftChange
+	updatedFiles := map[string]bool{}
+
+	for _, p := range posts {
+		if !p.Pending && !containsTag(p.Tags, oldLow) {
+			continue
+		}
+		if !valid.MatchString(p.File) || p.File == "_index.md" {
+			continue
+		}
+		dest := filepath.Join(blogReal, p.File)
+		if linfo, lerr := os.Lstat(dest); lerr == nil {
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				resolved, rerr := resolveSymlinkTarget(dest)
+				if rerr != nil || !isSubpath(siteReal, resolved) {
+					continue
+				}
+			}
+		} else if !os.IsNotExist(lerr) {
+			return nil, 500, fmt.Errorf("读取文章失败: %s", p.File)
+		}
+		if !isSubpath(blogReal, dest) {
+			continue
+		}
+
+		var diskBytes []byte
+		var diskExists bool
+		if !p.Pending {
+			diskBytes = []byte(p.Text)
+			diskExists = true
+		} else {
+			var diskErr error
+			diskBytes, diskErr = os.ReadFile(dest)
+			diskExists = diskErr == nil
+			if diskErr != nil && !os.IsNotExist(diskErr) {
+				return nil, 500, fmt.Errorf("读取文章失败: %s", p.File)
+			}
+		}
+		if diskExists {
+			dp := Post{Text: string(diskBytes)}
+			if meta(&dp) == nil && containsTag(dp.Tags, oldLow) {
+				nextTags := replaceTagInList(dp.Tags, oldLow, newTag)
+				if !stringSlicesEqual(dp.Tags, nextTags) {
+					rewritten, err := rewriteFrontmatterTags(string(diskBytes), nextTags)
+					if err != nil {
+						return nil, 400, fmt.Errorf("文章 %s 标签格式无法自动更新：%s", p.Title, err.Error())
+					}
+					newBytes := []byte(rewritten)
+					diskChanges = append(diskChanges, diskFileChange{
+						file:     p.File,
+						dest:     dest,
+						oldBytes: diskBytes,
+						newBytes: newBytes,
+					})
+					diskNewBase[p.File] = digest(newBytes)
+					updatedFiles[p.File] = true
+				}
+			}
+		}
+
+		if !p.Pending {
+			continue
+		}
+		dr, hasDraft := dm[p.File]
+		if !hasDraft {
+			continue
+		}
+		newBase := dr.base
+		changedDisk := false
+		if nb, ok := diskNewBase[p.File]; ok && !p.Conflict {
+			newBase = nb
+			changedDisk = true
+		}
+		dp := Post{Text: dr.body}
+		newBody := dr.body
+		if meta(&dp) == nil && containsTag(dp.Tags, oldLow) {
+			nextTags := replaceTagInList(dp.Tags, oldLow, newTag)
+			if !stringSlicesEqual(dp.Tags, nextTags) {
+				rewritten, err := rewriteFrontmatterTags(dr.body, nextTags)
+				if err != nil {
+					return nil, 400, fmt.Errorf("草稿 %s 标签格式无法自动更新：%s", p.Title, err.Error())
+				}
+				newBody = rewritten
+				updatedFiles[p.File] = true
+			}
+		}
+		if newBody != dr.body || changedDisk {
+			draftChanges = append(draftChanges, draftChange{
+				file:     p.File,
+				newBody:  newBody,
+				newBase:  newBase,
+				sameDisk: digest([]byte(newBody)) == newBase && diskExists,
+			})
+		}
+	}
+
+	dbFailed := false
+	commitDB := func() error {
+		tx, err := db.Begin()
+		if err != nil {
+			dbFailed = true
+			return fmt.Errorf("更新数据库失败")
+		}
+		defer tx.Rollback()
+		if err := deleteTagUnicode(tx, oldLow); err != nil {
+			dbFailed = true
+			return fmt.Errorf("重命名标签失败")
+		}
+		if newLow != oldLow {
+			if err := deleteTagUnicode(tx, newLow); err != nil {
+				dbFailed = true
+				return fmt.Errorf("重命名标签失败")
+			}
+		}
+		if _, err := tx.Exec("INSERT OR IGNORE INTO tags(name) VALUES(?)", newTag); err != nil {
+			dbFailed = true
+			return fmt.Errorf("保存标签失败")
+		}
+		for _, dc := range draftChanges {
+			if dc.sameDisk {
+				if _, err := tx.Exec("DELETE FROM drafts WHERE file=?", dc.file); err != nil {
+					dbFailed = true
+					return fmt.Errorf("更新草稿失败")
+				}
+			} else {
+				if _, err := tx.Exec("UPDATE drafts SET body=?,base=? WHERE file=?", dc.newBody, dc.newBase, dc.file); err != nil {
+					dbFailed = true
+					return fmt.Errorf("更新草稿失败")
+				}
+			}
+		}
+		if len(diskChanges) > 0 {
+			msg := fmt.Sprintf("%s · 重命名标签 #%s → #%s · 已更新 %d 篇文章", time.Now().Format("2006-01-02 15:04"), oldTag, newTag, len(diskChanges))
+			if err := recordHistory(tx, msg); err != nil {
+				dbFailed = true
+				return fmt.Errorf("记录构建历史失败")
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			dbFailed = true
+			return fmt.Errorf("提交标签变更失败")
+		}
+		return nil
+	}
+
+	if len(diskChanges) > 0 && cfg.HugoBinary != "" {
+		if err := publishStagedChanges(ctx, diskChanges, commitDB); err != nil {
+			code := 422
+			if dbFailed {
+				code = 500
+			}
+			return nil, code, err
+		}
+	} else {
+		writtenCount := 0
+		rollbackDisk := func() {
+			for i := writtenCount - 1; i >= 0; i-- {
+				c := diskChanges[i]
+				if err := atomicWriteFile(c.dest, c.oldBytes, 0644); err != nil {
+					log.Printf("rollback tag rename failed for %s: %v", c.file, err)
+				}
+			}
+		}
+		for _, c := range diskChanges {
+			if err := atomicWriteFile(c.dest, c.newBytes, 0644); err != nil {
+				rollbackDisk()
+				return nil, 500, fmt.Errorf("写入文章失败: %s", c.file)
+			}
+			writtenCount++
+		}
+		if err := commitDB(); err != nil {
+			rollbackDisk()
+			return nil, 500, err
+		}
+		enforceDBPermissions(cfg.DataDir)
+	}
+
+	updatedPosts, err := list()
+	if err != nil {
+		return nil, 500, fmt.Errorf("读取文章失败")
+	}
+	st, err := savedTags()
+	if err != nil {
+		return nil, 500, fmt.Errorf("读取标签失败")
+	}
+	return map[string]any{"posts": updatedPosts, "tags": st, "tag": newTag, "updated": len(updatedFiles)}, 200, nil
+}
+

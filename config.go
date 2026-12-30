@@ -566,12 +566,16 @@ func hostAllowed(allowed map[string]bool, host, scheme string) bool {
 }
 
 func verifyRequest(r *http.Request, c Config) error {
+	return verifyRequestWithContentType(r, c, "application/json")
+}
+
+func verifyRequestWithContentType(r *http.Request, c Config, wantMediaType string) error {
 	if r.Method != http.MethodPost {
 		return fmt.Errorf("不允许的请求方法")
 	}
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		return fmt.Errorf("需要 application/json 请求")
+	if err != nil || mediaType != wantMediaType {
+		return fmt.Errorf("需要 %s 请求", wantMediaType)
 	}
 	effScheme := "http"
 	if r.TLS != nil {

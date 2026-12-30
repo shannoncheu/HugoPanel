@@ -1,4 +1,4 @@
-import os, stat
+import os, stat, re, gzip
 import urllib.request as u, urllib.error as er, json, hashlib, secrets, subprocess, time, shutil, tempfile
 from pathlib import Path
 
@@ -114,6 +114,40 @@ with tempfile.TemporaryDirectory(dir='.') as wd:
             assert 'RemoveMe' not in disk_md and 'KeepMe' in disk_md
             assert b'RemoveMe' not in (root / 'releases/current/p/6/index.html').read_bytes()
             print('global tag add / list / cascade delete / rebuild OK')
+
+            # Verify hashed assets and all code-split ESM chunks return 200 immutable
+            def get_asset(path):
+                req_obj = u.Request('http://127.0.0.1:55532' + path, headers={'Accept-Encoding': 'gzip'}, method='GET')
+                resp = u.urlopen(req_obj, timeout=10)
+                assert resp.status == 200, (path, resp.status)
+                raw = resp.read()
+                if resp.headers.get('Content-Encoding') == 'gzip':
+                    raw = gzip.decompress(raw)
+                return raw.decode('utf-8'), resp.headers
+
+            html, _ = get_asset('/')
+            css_m = re.search(r'/[0-9a-f]{16}/style\.css', html)
+            app_m = re.search(r'/[0-9a-f]{16}/app\.js', html)
+            assert css_m and app_m, 'missing hashed asset links in index.html'
+            _, css_hdr = get_asset(css_m.group(0))
+            assert 'immutable' in css_hdr.get('Cache-Control', ''), css_hdr
+            app_prefix = app_m.group(0).rsplit('/', 1)[0]
+            app_js, app_hdr = get_asset(app_m.group(0))
+            assert 'immutable' in app_hdr.get('Cache-Control', ''), app_hdr
+            seen = set()
+            queue = list(re.findall(r'\./(chunk-[A-Za-z0-9_-]+\.js)', app_js))
+            assert queue, 'expected code-split chunk imports in app.js'
+            while queue:
+                chunk = queue.pop(0)
+                if chunk in seen:
+                    continue
+                seen.add(chunk)
+                chunk_js, ch_hdr = get_asset(f'{app_prefix}/{chunk}')
+                assert 'immutable' in ch_hdr.get('Cache-Control', ''), (chunk, ch_hdr)
+                for nested in re.findall(r'\./(chunk-[A-Za-z0-9_-]+\.js)', chunk_js):
+                    if nested not in seen:
+                        queue.append(nested)
+            print(f'ESM code-split assets OK ({len(seen)} chunks)')
         finally:
             proc.terminate()
             proc.wait()

@@ -62,6 +62,7 @@ for arg in "$@"; do
   prev="$arg"
 done
 mkdir -p "$dest"
+echo "<!doctype html><html><body>home</body></html>" > "$dest/index.html"
 for f in content/blog/*.md; do
   [ -f "$f" ] || continue
   url=$(grep -E '^url[[:space:]]*[:=]' "$f" | head -n1 | sed -E 's/^url[[:space:]]*[:=][[:space:]]*"?([^"]+)"?/\1/' | tr -d ' ')

@@ -2,121 +2,497 @@
 window.panelStatus = fetch('/api/status',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})
   .then(async r=>{const t=await r.text();let d=null;try{d=t?JSON.parse(t):null}catch{}return r.ok&&d?d:{_error:d?.error||`连接失败 (HTTP ${r.status})`}})
   .catch(()=>({_error:'连接失败，请检查网络或配置后刷新'}))
-</script><link rel="stylesheet" href="/style.css"><style>
-[v-cloak]{display:none}input{color:inherit;border:1px solid var(--line);padding:11px;background:var(--bg);border-radius:8px;font:inherit;min-width:0}aside button{width:100%;text-align:left}aside button span,td:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}aside button span{flex:1}.cm-editor{font-size:16px;line-height:1.9;min-height:46vh}.cm-editor .cm-content{font-family:Consolas,"Microsoft YaHei",monospace;caret-color:var(--tx)}.cm-editor.cm-focused{outline:0}.cm-editor .cm-cursor{border-color:var(--tx)}.cm-editor .cm-gutters{display:none}.cm-editor .cm-activeLine{background:var(--tag)}.dark .cm-content span{color:#c5b1fb}.error{position:fixed;bottom:42px;right:15px;background:#ffe8de;color:#983510;max-width:90vw;padding:15px;z-index:7}header{gap:8px}header .bold{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}header button{flex:none}.tools{gap:6px}.library td:first-child{max-width:36vw}tr[role=button]{cursor:pointer}.library h1{margin-top:12px}article{margin-top:24px}article h1{margin:16px 0;overflow-wrap:anywhere}button:disabled{opacity:.5}.library input{width:100%;margin:14px 0}.mobile{display:none}@media(max-width:950px){.mobile{display:flex}aside.expanded{display:flex}.library td{padding:12px 5px}.library td:first-child{max-width:46vw}footer{font-size:11px}header .bold{display:none}}
-</style>
+</script><style>[v-cloak]{display:none}</style><link rel="stylesheet" href="/style.css">
 <body>
 <script>document.body.classList.toggle('dark',localStorage.dark==='true')</script>
 <section id="gate">
-  <div class="signin">
-    <h1 lang="ko">아기고양이</h1>
+  <div class="signin signin-card">
+    <div class="signin-head">
+      <span class="brand-mark brand-mark-lg" aria-hidden="true"></span>
+      <h1 lang="ko">아기고양이</h1>
+      <p class="signin-sub" id="signinSub">Hugo 写作面板</p>
+    </div>
     <form id="signin" hidden>
       <label for="password" id="prompt">密码</label>
-      <input type="password" id="password" autocomplete="current-password" required>
+      <div class="pw-wrap">
+        <input type="password" id="password" autocomplete="current-password" placeholder="输入访问密码" required>
+        <button type="button" id="pwToggle" class="pw-toggle" aria-label="显示密码" aria-pressed="false">
+          <svg class="pw-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>
+          <svg class="pw-eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>
+        </button>
+      </div>
       <button class="primary" type="submit">登录</button>
     </form>
     <div id="notice" role="status">正在连接…</div>
   </div>
 </section>
 <div id="app" v-cloak><div :class="{focus:focus&&post}">
-<button class="error" v-if="err" @click="err=''">{{err}}　×</button>
+<div class="error" v-if="err" role="alert"><span>{{err}}</span><button type="button" class="err-close" @click="err=''" aria-label="关闭提示"><icon name="X"></icon></button></div>
 
 <template v-if="token">
 <div v-if="expanded" class="backdrop" @click="expanded=false" aria-hidden="true"></div>
-<aside :class="{expanded}"><div class="brand"><span lang="ko">아기고양이</span><button class="mobile" style="width:auto" aria-label="关闭菜单" @click="expanded=false">×</button></div>
-<button class="row" :disabled="busy||tagMutating" @click="search"><icon name="Search"></icon>搜索 </button>
-<button class="row" v-for="t in ['全部文章','草稿箱','构建记录']" :disabled="busy||tagMutating" :class="{active:!post&&tab===t&&!activeTag}" @click="go(t)"><icon :name="t==='全部文章'?'Files':t==='草稿箱'?'FilePenLine':'History'"></icon>{{t}}</button>
-<div class="sub">文件　 /　blog</div>
-<div class="tree"><button class="row" v-for="p in posts" :title="p.File" :disabled="busy||tagMutating" :class="{active:p.File===post?.File}" @click="open(p)"><icon name="FileText"></icon><span>{{p.Pending?'• ':''}}{{p.Title}}</span></button></div>
-<div class="sub sub-head"><span>标签</span><button class="sub-btn" :title="showNewTag?'收起':'新建标签'" :aria-label="showNewTag?'收起新建标签':'新建标签'" :disabled="busy||tagMutating" @click="toggleSidebarTagInput">{{showNewTag?'×':'＋'}}</button></div>
-<form v-if="showNewTag" class="sidebar-tag-form" @submit.prevent="createGlobalTag">
-<input ref="sidebarTagInput" v-model="newGlobalTag" placeholder="新标签名" maxlength="80" :disabled="busy||tagMutating">
-<button class="primary" type="submit" :disabled="busy||tagMutating||!newGlobalTag.trim()">添加</button>
-</form>
-<div class="tag-item" v-for="t in tags" :key="t"><button class="row tag-filter" :disabled="busy||tagMutating" :class="{active:!post&&tab==='全部文章'&&activeTag.toLowerCase()===t.toLowerCase()}" @click="go('全部文章','',t)"><span>#　{{t}}</span><span class="tag-cnt" v-if="tagCounts[t.toLowerCase()]">{{tagCounts[t.toLowerCase()]}}</span></button><button class="tag-del" :title="'删除标签 '+t" :aria-label="'删除标签 '+t" :disabled="busy||tagMutating" @click.stop="askDeleteTag(t)">×</button></div>
-<button class="row" style="margin-top:auto" :disabled="busy||tagMutating" @click="logout">退出登录</button></aside>
-<header><button class="mobile" aria-label="打开菜单" :disabled="busy||tagMutating" @click="expanded=true">☰</button><button :disabled="busy||tagMutating" @click="go('全部文章')">文章</button><span class="bold optional">/　{{post?.Title||tab}}</span><span class="end"></span><button @click="theme" title="切换明暗" aria-label="切换明暗"><icon name="SunMoon"></icon></button><template v-if="post"><button @click="save()" :disabled="busy||tagMutating||!!page||conflict">暂存</button><button @click="preview" :disabled="busy||tagMutating">{{page?'返回编辑':busy?'处理中…':''}}<template v-if="!page&&!busy"><span class="optional">Hugo </span>预览</template></button><button class="primary" @click="chooseTags(true)" :disabled="!!page||busy||tagMutating||conflict">发布</button></template><button v-else class="primary" :disabled="busy||tagMutating" @click="create">＋ 新建<span class="optional">文章</span></button></header>
-<main><article v-if="post" :class="{wide:split&&!page}"><h1>{{post.Title}}</h1><div class="flex muted tagrow">{{post.Date}}　<span class="tag tag-pill" v-for="t in post.Tags" :key="t"><span>{{t}}</span><button v-if="!page" class="tag-x" :disabled="busy||tagMutating||conflict" :aria-label="'移除标签 '+t" :title="'移除 '+t" @click="quickRemoveTag(t)">×</button></span><input v-if="!page" class="inline-tag-input" v-model="inlineTag" placeholder="＋ 新标签，回车添加" maxlength="80" :disabled="busy||tagMutating||conflict" @keydown.enter="onTagEnter($event,'inline')"><button class="tagtrigger" v-if="!page" :disabled="busy||tagMutating||conflict" @click="chooseTags(false)">选择标签</button><code>{{post.URL}}</code></div>
-<div v-if="conflict" class="conflict" role="alert"><span>检测到磁盘文件已被外部修改，当前草稿无法直接保存。请先复制需要保留的内容。</span><button @click="discard" :disabled="busy||tagMutating">放弃草稿并重新加载</button></div>
-<div v-if="authExpired" class="conflict" role="alert"><span>登录会话已失效（请确认浏览器 Cookie 与反向代理配置），请复制未保存的内容后重新登录。</span><button @click="relogin">重新登录</button></div>
-<dialog ref="tagsDialog" class="tagdialog" aria-labelledby="tagTitle" @cancel="tagSaving && $event.preventDefault()" @click="if($event.target===$event.currentTarget&&!tagSaving)$refs.tagsDialog.close()">
-<h2 id="tagTitle">{{tagPublish?'发布到测试站':'编辑标签'}}</h2>
-<p class="muted">{{post.Title}}</p>
-<div class="taggroup"><button v-for="t in selected" :key="t" class="tag" @click="flipTag(t)" :aria-label="'移除 '+t">{{t}}　×</button><span v-if="!selected.length" class="muted">暂未选择标签</span></div>
-<input ref="tagBox" v-model="tagText" aria-label="搜索或新建标签" placeholder="搜索或输入新标签，按回车添加" @keydown.enter="onTagEnter($event,'dialog')" maxlength="80">
-<div class="taggroup options">
-<button v-if="tagText.trim()&&!tags.concat(selected).some(t=>t.toLowerCase()===tagText.trim().toLowerCase())" class="newtag" @click="addTag">＋ 新建「{{tagText.trim()}}」</button>
-<button v-for="t in tags.filter(x=>!selected.some(s=>s.toLowerCase()===x.toLowerCase())&&x.toLowerCase().includes(tagText.trim().toLowerCase()))" :key="t" @click="flipTag(t)"># {{t}}</button>
+<aside :class="{expanded}">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <span class="brand-name" lang="ko">아기고양이</span>
+    <button type="button" class="mobile icon-btn" aria-label="关闭菜单" @click="expanded=false"><icon name="X"></icon></button>
+  </div>
+  <button type="button" class="search-btn" :disabled="busy||tagMutating" @click="search"><icon name="Search"></icon><span>快速跳转…</span><kbd class="kbd optional">⌘K</kbd></button>
+  <nav class="aside-nav" aria-label="主导航">
+    <button type="button" class="row" v-for="t in ['全部文章','草稿箱','构建记录']" :key="t" :disabled="busy||tagMutating" :class="{active:!post&&tab===t&&!activeTag}" @click="go(t)">
+      <icon :name="t==='全部文章'?'Files':t==='草稿箱'?'FilePenLine':'History'"></icon>
+      <span class="nav-label">{{t}}</span>
+      <span class="nav-cnt tnum" v-if="t==='全部文章'&&posts.length">{{posts.length}}</span>
+      <span class="nav-cnt warn tnum" v-else-if="t==='草稿箱'&&draftCount">{{draftCount}}</span>
+    </button>
+  </nav>
+  <div class="sub sub-head">
+    <span>文件 <span class="sub-path">blog/</span></span>
+    <button type="button" class="sub-btn" title="新建文章" aria-label="新建文章" :disabled="busy||tagMutating" @click="create"><icon name="Plus"></icon></button>
+  </div>
+  <div class="tree">
+    <button type="button" class="row" v-for="p in posts" :key="p.File" :title="p.File" :disabled="busy||tagMutating" :class="{active:p.File===post?.File}" @click="open(p)">
+      <icon name="FileText"></icon>
+      <span class="tree-title">{{p.Title}}</span>
+      <span v-if="p.Pending" class="status-dot warn" title="有未发布的暂存修改"></span>
+      <span v-else-if="p.Draft" class="status-dot draft" title="草稿"></span>
+    </button>
+  </div>
+  <div class="sub sub-head">
+    <span>标签 <span class="sub-cnt tnum" v-if="tags.length">{{tags.length}}</span></span>
+    <div class="sub-actions">
+      <button v-if="tags.length" type="button" class="sub-manage" :class="{on:manageTags}" :disabled="busy||tagMutating" @click="manageTags=!manageTags">{{manageTags?'完成':'管理'}}</button>
+      <button type="button" class="sub-btn" :class="{on:showNewTag}" :title="showNewTag?'收起':'新建标签'" :aria-label="showNewTag?'收起新建标签':'新建标签'" :disabled="busy||tagMutating" @click="toggleSidebarTagInput"><icon :name="showNewTag?'X':'Plus'"></icon></button>
+    </div>
+  </div>
+  <form v-if="showNewTag" class="sidebar-tag-form" @submit.prevent="createGlobalTag">
+    <icon name="Hash"></icon>
+    <input ref="sidebarTagInput" v-model="newGlobalTag" placeholder="新标签名，回车添加" maxlength="80" :disabled="busy||tagMutating">
+    <button type="submit" class="tag-submit" aria-label="确认添加标签" :disabled="busy||tagMutating||!newGlobalTag.trim()"><icon name="Check"></icon></button>
+  </form>
+  <div class="tag-list" :class="{managing:manageTags}">
+    <div class="tag-item" v-for="t in tags" :key="t">
+      <button type="button" class="row tag-filter" :disabled="busy||tagMutating" :class="{active:!post&&tab==='全部文章'&&activeTag.toLowerCase()===t.toLowerCase()}" @click="go('全部文章','',t)">
+        <icon name="Hash" class="tag-hash"></icon>
+        <span class="tag-label">{{t}}</span>
+        <span class="tag-cnt tnum" v-if="tagCounts[t.toLowerCase()]">{{tagCounts[t.toLowerCase()]}}</span>
+      </button>
+      <div class="tag-ops">
+        <button type="button" class="tag-op tag-edit" :title="'重命名标签 '+t" :aria-label="'重命名标签 '+t" :disabled="busy||tagMutating" @click.stop="askRenameTag(t)"><icon name="Pencil"></icon></button>
+        <button type="button" class="tag-op tag-del" :title="'删除标签 '+t" :aria-label="'删除标签 '+t" :disabled="busy||tagMutating" @click.stop="askDeleteTag(t)"><icon name="X"></icon></button>
+      </div>
+    </div>
+  </div>
+  <div class="aside-foot">
+    <button type="button" class="row logout-btn" :disabled="busy||tagMutating" @click="logout"><icon name="LogOut"></icon><span>退出登录</span></button>
+  </div>
+</aside>
+
+<header>
+  <button type="button" class="mobile icon-btn" aria-label="打开菜单" :disabled="busy||tagMutating" @click="expanded=true"><icon name="Menu"></icon></button>
+  <button type="button" class="crumb-root" :disabled="busy||tagMutating" @click="go('全部文章')">文章</button>
+  <icon name="ChevronRight" class="crumb-sep optional"></icon>
+  <span class="crumb-cur optional"><span v-if="post&&(post.Pending||status==='待暂存')" class="status-dot warn"></span><span class="crumb-text">{{post?titleEdit||post.Title:tab}}</span></span>
+  <span class="end"></span>
+  <button type="button" class="icon-btn" @click="theme" :title="isDark?'切换到浅色':'切换到深色'" :aria-label="isDark?'切换到浅色':'切换到深色'"><icon :name="isDark?'Sun':'Moon'"></icon></button>
+  <span class="h-sep"></span>
+  <template v-if="post">
+    <button type="button" class="ghost-btn" @click="save()" :disabled="busy||tagMutating||!!page||conflict">暂存</button>
+    <button type="button" class="ghost-btn" @click="preview" :disabled="busy||tagMutating">{{page?'返回编辑':busy?'处理中…':''}}<template v-if="!page&&!busy"><span class="optional">Hugo </span>预览</template></button>
+    <button type="button" class="primary" @click="chooseTags(true)" :disabled="!!page||busy||tagMutating||conflict">发布</button>
+    <div class="more-wrap" ref="moreWrap">
+      <button type="button" class="icon-btn" :class="{on:moreOpen}" aria-label="更多操作" title="更多操作" :disabled="busy||tagMutating" @click="moreOpen=!moreOpen"><icon name="Ellipsis"></icon></button>
+      <div v-if="moreOpen" class="more-menu" role="menu">
+        <button type="button" class="menu-item" role="menuitem" :disabled="!!page||conflict||post.BadMeta||!parts?.hasFront" @click="toggleDraft">
+          <icon name="FilePenLine"></icon><span>{{post.Draft?'取消草稿标记':'转为草稿'}}</span>
+        </button>
+        <button type="button" class="menu-item" role="menuitem" :disabled="!post.Pending" @click="askDiscard">
+          <icon name="RotateCcw"></icon><span>放弃暂存修改</span>
+        </button>
+        <div class="menu-sep"></div>
+        <button type="button" class="menu-item danger-item" role="menuitem" @click="askDeletePost">
+          <icon name="Trash2"></icon><span>删除文章</span>
+        </button>
+      </div>
+    </div>
+  </template>
+  <button v-else type="button" class="primary" :disabled="busy||tagMutating" @click="create"><icon name="Plus"></icon><span>新建<span class="optional">文章</span></span></button>
+</header>
+
+<main>
+  <div v-if="authExpired" class="conflict auth-banner" role="alert"><span>登录会话已失效（请确认浏览器 Cookie 与反向代理配置），请复制未保存的内容后重新登录。</span><button type="button" @click="relogin">重新登录</button></div>
+
+  <article v-if="post" :class="{wide:split&&!page}">
+    <textarea v-if="!page&&!conflict&&parts?.hasFront&&!post.BadMeta" ref="titleInput" class="title-input" rows="1" :value="titleEdit" placeholder="输入文章标题…" aria-label="文章标题" @input="onTitleInput" @keydown.enter="onTitleEnter"></textarea>
+    <h1 v-else>{{post.Title}}</h1>
+    <div class="props">
+      <div class="prop-row">
+        <div class="prop-key"><icon name="Calendar"></icon><span>日期</span></div>
+        <div class="prop-val">
+          <span class="tnum prop-date">{{post.Date}}</span>
+          <button v-if="!page&&!conflict&&parts?.hasFront&&!post.BadMeta" type="button" class="prop-mini-btn" title="更新文章日期为当前时间" :disabled="busy||tagMutating" @click="setTodayDate"><icon name="Clock"></icon><span>设为现在</span></button>
+          <span class="badge" :class="postStatus(post).cls"><span class="dot"></span>{{postStatus(post).label}}</span>
+        </div>
+      </div>
+      <div class="prop-row">
+        <div class="prop-key"><icon name="Link2"></icon><span>短链</span></div>
+        <div class="prop-val">
+          <button type="button" class="slug-pill" :class="{copied:copiedUrl}" :title="copiedUrl?'已复制':'点击复制短链'" @click="copyURL(post.URL)">
+            <span class="mono">{{post.URL}}</span>
+            <icon :name="copiedUrl?'Check':'Copy'"></icon>
+          </button>
+          <a v-if="livePostURL" class="slug-ext" :href="livePostURL" target="_blank" rel="noopener noreferrer" title="在新窗口打开线上文章" aria-label="在新窗口打开线上文章"><icon name="ExternalLink"></icon></a>
+        </div>
+      </div>
+      <div class="prop-row prop-row-tags">
+        <div class="prop-key"><icon name="Tag"></icon><span>标签</span></div>
+        <div class="prop-val prop-val-tags" ref="tagPopWrap">
+          <div class="prop-tags">
+            <span class="tag-chip" v-for="t in post.Tags" :key="t">
+              <span class="hash">#</span>
+              <span class="tag-name">{{t}}</span>
+              <button v-if="!page" type="button" class="tag-chip-x" :disabled="busy||tagMutating||conflict" :aria-label="'移除标签 '+t" :title="'移除 '+t" @click="quickRemoveTag(t)"><icon name="X"></icon></button>
+            </span>
+            <button v-if="!page" type="button" class="tag-add-btn" :class="{open:tagPopOpen}" :disabled="busy||tagMutating||conflict" @click="toggleTagPopover"><icon name="Plus"></icon><span>{{(post.Tags&&post.Tags.length)?'添加':'添加标签'}}</span></button>
+            <span v-else-if="!(post.Tags&&post.Tags.length)" class="muted prop-empty">未设置</span>
+          </div>
+          <div v-if="tagPopOpen&&!page" class="tag-popover" role="dialog" aria-label="快速编辑标签">
+            <div class="pop-input-wrap">
+              <icon name="Hash"></icon>
+              <input ref="inlineTagBox" v-model="inlineTag" placeholder="搜索或输入新标签，回车添加" maxlength="80" :disabled="busy||tagMutating||conflict" @keydown.enter="onTagEnter($event,'inline')" @keydown.escape.stop="closeTagPopover">
+            </div>
+            <div class="pop-list">
+              <button v-if="canCreateInlineTag" type="button" class="pop-item pop-create" :disabled="busy||tagMutating" @click="quickAddTag()">
+                <icon name="Plus"></icon>
+                <span>新建并添加</span>
+                <span class="tag-chip mini"># {{inlineTag.trim()}}</span>
+              </button>
+              <button v-for="t in popoverTags" :key="t" type="button" class="pop-item" :class="{picked:isPostTag(t)}" :disabled="busy||tagMutating" @click="togglePostTag(t)">
+                <span class="pop-tag-name"><span class="hash">#</span>{{t}}</span>
+                <span class="pop-meta">
+                  <span class="tag-cnt tnum" v-if="tagCounts[t.toLowerCase()]">{{tagCounts[t.toLowerCase()]}}</span>
+                  <icon v-if="isPostTag(t)" name="Check" class="pop-chk"></icon>
+                </span>
+              </button>
+              <div v-if="!popoverTags.length&&!canCreateInlineTag" class="pop-empty">暂无标签，直接输入名称并回车创建</div>
+            </div>
+            <div class="pop-foot">
+              <span>回车创建 · 点击切换</span>
+              <button type="button" class="pop-more" :disabled="busy||tagMutating" @click="closeTagPopover();chooseTags(false)">弹窗编辑…</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="conflict" class="conflict" role="alert"><span>检测到磁盘文件已被外部修改，当前草稿无法直接保存。请先复制需要保留的内容。</span><button type="button" @click="discard" :disabled="busy||tagMutating">放弃草稿并重新加载</button></div>
+
+    <dialog ref="tagsDialog" class="tagdialog" aria-labelledby="tagTitle" @cancel="tagSaving && $event.preventDefault()" @click="$event.target===$event.currentTarget&&!tagSaving&&$refs.tagsDialog.close()">
+      <div class="dlg-head">
+        <h2 id="tagTitle">{{tagPublish?'发布文章':'编辑标签'}}</h2>
+        <p class="muted dlg-sub">{{titleEdit||post.Title}}</p>
+      </div>
+      <div v-if="tagPublish&&post.Draft" class="dlg-hint">该文章当前为草稿，确认发布后将自动取消草稿标记。</div>
+      <div class="tag-well">
+        <button type="button" v-for="t in selected" :key="t" class="tag-chip picked" @click="flipTag(t)" :aria-label="'移除 '+t">
+          <span class="hash">#</span>
+          <span class="tag-name">{{t}}</span>
+          <icon name="X" class="chip-x-icon"></icon>
+        </button>
+        <span v-if="!selected.length" class="muted tag-well-empty">暂未选择标签</span>
+      </div>
+      <div class="dlg-input-wrap">
+        <icon name="Hash"></icon>
+        <input ref="tagBox" v-model="tagText" aria-label="搜索或新建标签" placeholder="搜索或输入新标签，按回车添加" @keydown.enter="onTagEnter($event,'dialog')" maxlength="80">
+      </div>
+      <div class="taggroup options">
+        <button type="button" v-if="tagText.trim()&&!tags.concat(selected).some(t=>t.toLowerCase()===tagText.trim().toLowerCase())" class="newtag" @click="addTag"><icon name="Plus"></icon><span>新建「{{tagText.trim()}}」</span></button>
+        <button type="button" v-for="t in tags.filter(x=>!selected.some(s=>s.toLowerCase()===x.toLowerCase())&&x.toLowerCase().includes(tagText.trim().toLowerCase()))" :key="t" @click="flipTag(t)">
+          <span><span class="hash">#</span>{{t}}</span>
+          <span class="opt-cnt tnum" v-if="tagCounts[t.toLowerCase()]">{{tagCounts[t.toLowerCase()]}}</span>
+        </button>
+      </div>
+      <div v-if="tagError" class="dlg-err" role="alert">{{tagError}}</div>
+      <div class="dlg-foot">
+        <button type="button" class="ghost-btn" :disabled="tagSaving" @click="$refs.tagsDialog.close()">取消</button>
+        <button type="button" class="primary" :disabled="tagSaving" @click="applyTags">{{tagSaving?'处理中…':tagPublish?'确认发布':'保存标签'}}</button>
+      </div>
+    </dialog>
+
+    <input ref="imgInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden @change="onImagePicked">
+
+    <template v-if="!page">
+      <div class="editor-bar">
+        <div class="format" aria-label="格式工具栏">
+          <template v-for="(g,gi) in groups" :key="gi">
+            <button type="button" v-for="i in g" :key="i" :aria-label="labels[i]" :title="labels[i]" :disabled="i==='Image'&&uploading" @mousedown.prevent @click="tool(i)"><icon :name="i"></icon></button>
+            <span class="sep" v-if="gi<groups.length-1"></span>
+          </template>
+        </div>
+        <div class="view-modes">
+          <button type="button" @click="showMeta=!showMeta" :class="{on:showMeta}" :disabled="!parts?.hasFront"><icon name="SlidersHorizontal"></icon><span>属性</span></button>
+          <button type="button" :class="{on:split}" @click="toggleSplit"><icon name="Columns2"></icon><span>分栏</span></button>
+          <button type="button" class="optional" :class="{on:focus}" @click="focus=!focus" :title="focus?'退出专注':'专注写作'" :aria-label="focus?'退出专注':'专注写作'"><icon :name="focus?'Minimize2':'Maximize2'"></icon></button>
+        </div>
+      </div>
+      <div v-show="showMeta" class="metadata">
+        <div class="meta-head">
+          <icon name="SlidersHorizontal"></icon>
+          <span class="meta-title">源码属性</span>
+          <span class="fmt-badge">{{post.Format}}</span>
+          <span class="end meta-hint optional">标题 · 日期 · 标签 · 短链</span>
+          <button type="button" class="meta-close" @click="showMeta=false" aria-label="收起属性"><icon name="X"></icon></button>
+        </div>
+        <textarea spellcheck="false" :value="frontEdit" @input="frontEdit=$event.target.value;changed()" rows="8"></textarea>
+      </div>
+    </template>
+
+    <div v-if="page" class="preview-html" v-html="page"></div>
+    <div v-show="!page" class="workspace" :class="{split,dragging:dragOver}" @paste="onEditorPaste" @dragover="onEditorDragOver" @dragleave="onEditorDragLeave" @drop="onEditorDrop">
+      <div id="editor"></div>
+      <div v-if="split" class="render" v-html="rendered"></div>
+    </div>
+  </article>
+
+  <section v-else class="library">
+    <div class="lib-head">
+      <h1>{{tab}}</h1>
+      <span class="lib-count tnum">{{tab==='构建记录'?historyItems.length+' 条':filtered.length+' 篇'}}</span>
+    </div>
+    <template v-if="tab==='构建记录'">
+      <div class="releases-card" v-if="releases.length">
+        <div class="rel-head">
+          <icon name="RotateCcw"></icon>
+          <span>留存版本</span>
+          <span class="rel-sub">最多保留最近 3 个发布快照</span>
+        </div>
+        <div class="rel-row" v-for="r in releases" :key="r.name">
+          <div class="rel-info">
+            <span class="mono rel-name">{{r.name}}</span>
+            <span v-if="r.time" class="rel-time tnum">{{r.time}}</span>
+          </div>
+          <span v-if="r.current" class="badge ok"><span class="dot"></span>当前线上</span>
+          <button v-else type="button" class="ghost-btn rel-btn" :disabled="busy||tagMutating" @click="askRollback(r)">回滚</button>
+        </div>
+      </div>
+      <div class="timeline" v-if="historyItems.length">
+        <div class="tl-item" v-for="(h,idx) in historyItems" :key="idx">
+          <span class="tl-dot" :class="h.kind"></span>
+          <div class="tl-body">
+            <div class="tl-top">
+              <span class="tl-title">{{h.title}}</span>
+              <span v-if="h.result" class="badge" :class="h.kind"><span class="dot"></span>{{h.result}}</span>
+            </div>
+            <div v-if="h.time" class="tl-time tnum">{{h.time}}</div>
+          </div>
+        </div>
+      </div>
+      <div v-else class="empty-state">
+        <icon name="History"></icon>
+        <p>暂无发布记录</p>
+      </div>
+    </template>
+    <template v-else>
+      <div v-if="activeTag" class="filterbar">
+        <span class="muted">当前标签</span>
+        <span class="tag-chip"><span class="hash">#</span><span class="tag-name">{{activeTag}}</span><button type="button" class="tag-chip-x" @click="activeTag=''" aria-label="清除标签筛选"><icon name="X"></icon></button></span>
+      </div>
+      <div class="search-box">
+        <icon name="Search"></icon>
+        <input id="search" v-model="q" placeholder="搜索标题、文件名或标签…">
+        <button v-if="q" type="button" class="search-clear" @click="q=''" aria-label="清除搜索"><icon name="X"></icon></button>
+      </div>
+      <div class="table-wrap" v-if="filtered.length">
+        <table>
+          <thead><tr><th>标题</th><th class="optional">标签</th><th class="col-desk">短链</th><th class="col-desk">状态</th><th class="optional">日期</th></tr></thead>
+          <tbody>
+            <tr v-for="p in filtered" :key="p.File" role="button" tabindex="0" @keydown.enter="open(p)" @click="open(p)">
+              <td>
+                <div class="cell-title">
+                  <icon name="FileText" class="optional"></icon>
+                  <span class="t-text">{{p.Title}}</span>
+                  <span class="badge m-only" :class="postStatus(p).cls"><span class="dot"></span>{{postStatus(p).label}}</span>
+                </div>
+                <div class="m-meta">
+                  <span class="tnum">{{p.Date}}</span>
+                  <span class="mono">{{p.URL}}</span>
+                  <span class="tag-chip mini" v-for="t in (p.Tags||[]).slice(0,3)" :key="t"># {{t}}</span>
+                </div>
+              </td>
+              <td class="optional">
+                <div class="cell-tags">
+                  <span class="tag-chip mini" v-for="t in p.Tags" :key="t"># {{t}}</span>
+                  <span v-if="!(p.Tags&&p.Tags.length)" class="muted">—</span>
+                </div>
+              </td>
+              <td class="mono col-desk">{{p.URL}}</td>
+              <td class="col-desk"><span class="badge" :class="postStatus(p).cls"><span class="dot"></span>{{postStatus(p).label}}</span></td>
+              <td class="optional muted tnum">{{p.Date}}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-else class="empty-state">
+        <icon name="Files"></icon>
+        <p>暂无匹配的文章</p>
+        <button v-if="q||activeTag" type="button" class="ghost-btn" @click="q='';activeTag=''">清除筛选条件</button>
+        <button v-else type="button" class="primary" @click="create"><icon name="Plus"></icon>新建文章</button>
+      </div>
+    </template>
+  </section>
+</main>
+
+<div v-if="cmdOpen" class="cmd-backdrop" @click.self="closeCmd(true)">
+  <div class="cmd-panel" role="dialog" aria-label="快捷命令面板">
+    <div class="cmd-head">
+      <icon name="Search"></icon>
+      <input ref="cmdInput" v-model="cmdQ" placeholder="搜索文章、标签或执行操作…" @keydown="onCmdKey">
+      <kbd class="kbd optional">ESC</kbd>
+    </div>
+    <div class="cmd-list" v-if="cmdItems.length">
+      <button v-for="(item,idx) in cmdItems" :key="item.id" type="button" class="cmd-item" :class="{active:idx===cmdIdx}" @mouseenter="cmdIdx=idx" @click="runCmdItem(item)">
+        <icon :name="item.icon"></icon>
+        <span class="cmd-title">{{item.title}}</span>
+        <span class="cmd-hint">{{item.hint}}</span>
+      </button>
+    </div>
+    <div v-else class="cmd-empty">无匹配结果</div>
+    <div class="cmd-foot optional"><span>↑↓ 选择</span><span>↵ 确认</span><span>ESC 关闭</span></div>
+  </div>
 </div>
-<div v-if="tagError" role="alert">{{tagError}}</div>
-<div class="flex"><button class="end" :disabled="tagSaving" @click="$refs.tagsDialog.close()">取消</button><button class="primary" :disabled="tagSaving" @click="applyTags">{{tagSaving?'处理中…':tagPublish?'确认发布':'保存标签'}}</button></div>
+
+<dialog ref="renameTagDialog" class="tagdialog" aria-labelledby="renameTagTitle" @cancel="tagMutating && $event.preventDefault()" @click="$event.target===$event.currentTarget&&!tagMutating&&$refs.renameTagDialog.close()">
+  <form @submit.prevent="confirmRenameTag">
+    <div class="dlg-head">
+      <h2 id="renameTagTitle">重命名标签</h2>
+      <p class="muted dlg-sub">将「# {{pendingRenameTag}}」重命名为新名称。若目标标签已存在，将自动合并并去重。</p>
+    </div>
+    <div class="dlg-input-wrap">
+      <icon name="Hash"></icon>
+      <input ref="renameTagBox" v-model="renameTagText" maxlength="80" placeholder="输入新标签名" :disabled="tagMutating">
+    </div>
+    <div v-if="renameTagError" class="dlg-err" role="alert">{{renameTagError}}</div>
+    <div class="dlg-foot">
+      <button type="button" class="ghost-btn" :disabled="tagMutating" @click="$refs.renameTagDialog.close()">取消</button>
+      <button type="submit" class="primary" :disabled="tagMutating||!renameTagText.trim()">{{tagMutating?'重命名中…':'确认重命名'}}</button>
+    </div>
+  </form>
 </dialog>
 
-<template v-if="!page">
-<div class="editbar">
-<button @click="showMeta=!showMeta" :class="{on:showMeta}" :disabled="!parts?.hasFront"><icon name="SlidersHorizontal"></icon>属性</button>
-<span class="end"></span>
-<button :class="{on:split}" @click="toggleSplit"><icon name="Columns2"></icon>分栏预览</button>
-<button class="optional" @click="focus=!focus" :title="focus?'退出专注':'专注写作'"><icon :name="focus?'Minimize2':'Maximize2'"></icon></button>
-</div>
-<div v-show="showMeta" class="metadata"><label>文章属性 · {{post.Format}}　修改标题、日期、标签与短链</label><textarea spellcheck="false" :value="frontEdit" @input="frontEdit=$event.target.value;changed()" rows="8"></textarea></div>
-<div class="format"><template v-for="g in groups"><button v-for="i in g" :aria-label="labels[i]" :title="labels[i]" @mousedown.prevent @click="tool(i)"><icon :name="i"></icon></button><span class="sep"></span></template></div>
-</template>
-<div v-if="page" class="preview-html" v-html="page"></div>
-<div v-show="!page" class="workspace" :class="{split}"><div id="editor"></div><div v-if="split" class="render" v-html="rendered"></div></div></article>
-
-<section v-else class="library"><h1>{{tab}}</h1>
-<template v-if="tab==='构建记录'"><p v-for="h in history">{{h}}</p><p v-if="!history.length">暂无发布记录</p></template>
-<template v-else><div v-if="activeTag" class="filterbar"><span class="tag"># {{activeTag}}</span><button @click="activeTag=''">清除标签筛选　×</button></div><input id="search" v-model="q" placeholder="搜索标题、文件名或标签"><table><tr><th>标题</th><th class="optional">标签</th><th>短链</th><th>状态</th><th class="optional">日期</th></tr>
-<tr v-for="p in filtered" role="button" tabindex="0" @keydown.enter="open(p)" @click="open(p)"><td>{{p.Title}}</td><td class="optional"><span class="tag" v-for="t in p.Tags">{{t}}</span></td><td class="mono">{{p.URL}}</td><td>{{p.Pending?'已暂存':p.Draft?'草稿':'已发布'}}</td><td class="optional muted">{{p.Date}}</td></tr></table><p v-if="!filtered.length" class="muted">暂无匹配的文章</p></template></section></main>
-<dialog ref="deleteTagDialog" class="tagdialog" aria-labelledby="deleteTagTitle" @cancel="tagMutating && $event.preventDefault()" @click="if($event.target===$event.currentTarget&&!tagMutating)$refs.deleteTagDialog.close()">
-<h2 id="deleteTagTitle">删除标签</h2>
-<p class="muted" v-if="pendingDeleteCount>0">确定删除「# {{pendingDeleteTag}}」？将同时从 {{pendingDeleteCount}} 篇文章中移除该标签并重新构建站点。</p>
-<p class="muted" v-else>确定删除未使用标签「# {{pendingDeleteTag}}」？</p>
-<div v-if="deleteTagError" role="alert">{{deleteTagError}}</div>
-<div class="flex"><button class="end" :disabled="tagMutating" @click="$refs.deleteTagDialog.close()">取消</button><button class="danger" :disabled="tagMutating" @click="confirmDeleteTag">{{tagMutating?'删除中…':'确认删除'}}</button></div>
+<dialog ref="deleteTagDialog" class="tagdialog" aria-labelledby="deleteTagTitle" @cancel="tagMutating && $event.preventDefault()" @click="$event.target===$event.currentTarget&&!tagMutating&&$refs.deleteTagDialog.close()">
+  <div class="dlg-head">
+    <h2 id="deleteTagTitle">删除标签</h2>
+    <p class="muted dlg-sub" v-if="pendingDeleteCount>0">确定删除「# {{pendingDeleteTag}}」？将同时从 {{pendingDeleteCount}} 篇文章中移除该标签并重新构建站点。</p>
+    <p class="muted dlg-sub" v-else>确定删除未使用标签「# {{pendingDeleteTag}}」？</p>
+  </div>
+  <div v-if="deleteTagError" class="dlg-err" role="alert">{{deleteTagError}}</div>
+  <div class="dlg-foot">
+    <button type="button" class="ghost-btn" :disabled="tagMutating" @click="$refs.deleteTagDialog.close()">取消</button>
+    <button type="button" class="danger" :disabled="tagMutating" @click="confirmDeleteTag">{{tagMutating?'删除中…':'确认删除'}}</button>
+  </div>
 </dialog>
-<footer>Hugo 0.169.0<span class="end">{{status}}</span><span v-if="post">{{count}} 字</span><span v-if="post">{{post.Format}}</span></footer></template></div></div><script>
+
+<dialog ref="discardDialog" class="tagdialog" aria-labelledby="discardTitle" @click="$event.target===$event.currentTarget&&$refs.discardDialog.close()">
+  <div class="dlg-head">
+    <h2 id="discardTitle">放弃暂存修改</h2>
+    <p class="muted dlg-sub">确定放弃「{{post?.Title}}」未发布的暂存修改并还原到磁盘版本？若为未发布的新建草稿，将被移除。</p>
+  </div>
+  <div class="dlg-foot">
+    <button type="button" class="ghost-btn" @click="$refs.discardDialog.close()">取消</button>
+    <button type="button" class="danger" @click="confirmDiscard">确认放弃</button>
+  </div>
+</dialog>
+
+<dialog ref="deletePostDialog" class="tagdialog" aria-labelledby="deletePostTitle" @cancel="busy && $event.preventDefault()" @click="$event.target===$event.currentTarget&&!busy&&$refs.deletePostDialog.close()">
+  <div class="dlg-head">
+    <h2 id="deletePostTitle">删除文章</h2>
+    <p class="muted dlg-sub">确定永久删除「{{post?.Title}}」？若文章已发布，将重新构建站点并从线上移除该页面。</p>
+  </div>
+  <div v-if="deletePostError" class="dlg-err" role="alert">{{deletePostError}}</div>
+  <div class="dlg-foot">
+    <button type="button" class="ghost-btn" :disabled="busy" @click="$refs.deletePostDialog.close()">取消</button>
+    <button type="button" class="danger" :disabled="busy" @click="confirmDeletePost">{{busy?'删除中…':'确认删除'}}</button>
+  </div>
+</dialog>
+
+<dialog ref="rollbackDialog" class="tagdialog" aria-labelledby="rollbackTitle" @cancel="busy && $event.preventDefault()" @click="$event.target===$event.currentTarget&&!busy&&$refs.rollbackDialog.close()">
+  <div class="dlg-head">
+    <h2 id="rollbackTitle">回滚发布版本</h2>
+    <p class="muted dlg-sub">确定将线上站点原子切换回 <span class="mono">{{pendingRollback}}</span>？当前版本仍会保留在留存列表中。</p>
+  </div>
+  <p class="dlg-hint">回滚只切换线上页面，不会修改文章源文件；之后再次发布任意文章时，站点会按当前内容重新构建。</p>
+  <div v-if="rollbackError" class="dlg-err" role="alert">{{rollbackError}}</div>
+  <div class="dlg-foot">
+    <button type="button" class="ghost-btn" :disabled="busy" @click="$refs.rollbackDialog.close()">取消</button>
+    <button type="button" class="primary" :disabled="busy" @click="confirmRollback">{{busy?'回滚中…':'确认回滚'}}</button>
+  </div>
+</dialog>
+
+<footer>
+  <span class="foot-engine">Hugo 0.169.0</span>
+  <span class="end"></span>
+  <span class="foot-status" v-if="status"><span class="status-dot" :class="status.includes('失败')?'err':status==='待暂存'||status==='暂存中'||status==='构建中'||status==='已暂存'||status==='上传图片中…'?'warn':'ok'"></span>{{status}}</span>
+  <span class="tnum" v-if="post">{{count}} 字<template v-if="readMins"> · 约 {{readMins}} 分钟</template></span>
+  <span class="fmt-mini" v-if="post">{{post.Format}}</span>
+</footer>
+</template></div></div><script>
 ;(async()=>{
   const gate=document.getElementById('gate'), form=document.getElementById('signin')
-  const input=form.querySelector('input'), button=form.querySelector('button')
+  const input=document.getElementById('password'), button=form.querySelector('button[type=submit]')
+  const pwToggle=document.getElementById('pwToggle')
   const notice=document.getElementById('notice')
+  function setNotice(text,isErr){notice.textContent=text;notice.classList.toggle('is-err',!!isErr)}
+  if(pwToggle){
+    const eye=pwToggle.querySelector('.pw-eye'), eyeOff=pwToggle.querySelector('.pw-eye-off')
+    pwToggle.onclick=()=>{
+      const show=input.type==='password'
+      input.type=show?'text':'password'
+      pwToggle.setAttribute('aria-pressed',String(show))
+      pwToggle.setAttribute('aria-label',show?'隐藏密码':'显示密码')
+      if(eye)eye.hidden=show
+      if(eyeOff)eyeOff.hidden=!show
+      input.focus()
+    }
+  }
   function enter(session){
     window.panelStatus=session
     form.hidden=true
     input.value=''
-    notice.textContent='正在打开…'
+    input.type='password'
+    setNotice('正在打开…',false)
     const app=document.createElement('script')
+    app.type='module'
     app.src='/app.js'
     app.onload=()=>gate.remove()
-    app.onerror=()=>{notice.textContent='加载失败，请刷新重试'}
+    app.onerror=()=>{setNotice('加载失败，请刷新重试',true)}
     document.head.append(app)
   }
   const state=await window.panelStatus
-  if(!state||state._error){notice.textContent=state?._error||'连接失败，请检查网络或配置后刷新';return}
+  if(!state||state._error){setNotice(state?._error||'连接失败，请检查网络或配置后刷新',true);return}
   if(state.token){enter(state);return}
   if(state.setup){
     document.getElementById('prompt').textContent='设置管理员密码（至少 12 个字符，不超过 72 字节）'
     input.autocomplete='new-password'
     input.minLength=12
+    input.placeholder='设置至少 12 位密码'
     button.textContent='创建并登录'
   }
-  notice.textContent=''
+  setNotice('',false)
   form.hidden=false
   form.onsubmit=async event=>{
     event.preventDefault()
     if(button.disabled)return
     button.disabled=true
-    notice.textContent='正在登录…'
+    setNotice('正在登录…',false)
     try{
       const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({Password:input.value})})
       const raw=await r.text()
       let result=null
       try{result=raw?JSON.parse(raw):null}catch{}
       if(r.ok&&result?.token){enter(result);return}
-      notice.textContent=result?.error||`登录失败 (HTTP ${r.status})`
+      setNotice(result?.error||`登录失败 (HTTP ${r.status})`,true)
       input.select()
-    }catch{notice.textContent='连接失败，请重试'}
+    }catch{setNotice('连接失败，请重试',true)}
     button.disabled=false
   }
 })()

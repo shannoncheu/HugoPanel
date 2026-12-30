@@ -5,6 +5,8 @@
 !go.sum
 !app.js
 !editor.js
+!cm.js
+!md.js
 !frontend_test.mjs
 !package*.json
 !web/

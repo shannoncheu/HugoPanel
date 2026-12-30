@@ -58,6 +58,7 @@ func setupTestEnv(t *testing.T) (string, func()) {
 		Port:         "55530",
 	}
 	afterReleaseSwitchHook = nil
+	clearMDCache()
 	retry = time.Time{}
 	failed = 0
 	db, err = sql.Open("sqlite3", "file:"+filepath.ToSlash(filepath.Join(dataDir, "wish.db")))
@@ -692,5 +693,101 @@ printf '<html><body>preview ok</body></html>' > public/p/1/index.html
 	}
 	if code := <-previewDone; code != 200 {
 		t.Fatalf("preview failed with code %d", code)
+	}
+}
+
+func TestHealthHeadSemaphoresAndMDCache(t *testing.T) {
+	tmp, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	// 1. /api/health supports GET, HEAD (empty body), POST, rejects PUT
+	reqHead := httptest.NewRequest(http.MethodHead, "http://127.0.0.1:55531/api/health", nil)
+	recHead := httptest.NewRecorder()
+	api(recHead, reqHead)
+	if recHead.Code != http.StatusOK || recHead.Body.Len() != 0 {
+		t.Fatalf("expected 200 empty body for HEAD /api/health, got %d len=%d", recHead.Code, recHead.Body.Len())
+	}
+	reqPut := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:55531/api/health", nil)
+	recPut := httptest.NewRecorder()
+	api(recPut, reqPut)
+	if recPut.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for PUT /api/health, got %d", recPut.Code)
+	}
+
+	// 2. mdCache hit and invalidation on overwrite
+	postPath := filepath.Join(cfg.SiteDir, "content/blog/cache.md")
+	v1 := "+++\ntitle = \"Cache V1\"\nurl = \"/p/1/\"\ndate = \"2025-12-01T10:00:00Z\"\n+++\nOne\n"
+	if err := atomicWriteFile(postPath, []byte(v1), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c1, err := readCachedMD(postPath)
+	if err != nil || c1.title != "Cache V1" {
+		t.Fatalf("readCachedMD v1 failed: %+v err=%v", c1, err)
+	}
+	c1Hit, err := readCachedMD(postPath)
+	if err != nil || c1Hit.digest != c1.digest || c1Hit.title != "Cache V1" {
+		t.Fatalf("readCachedMD cache hit mismatch: %+v err=%v", c1Hit, err)
+	}
+	v2 := "+++\ntitle = \"Cache V2\"\nurl = \"/p/1/\"\ndate = \"2025-12-01T10:00:00Z\"\n+++\nTwo\n"
+	if err := atomicWriteFile(postPath, []byte(v2), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := readCachedMD(postPath)
+	if err != nil || c2.title != "Cache V2" || c2.digest == c1.digest {
+		t.Fatalf("expected cache invalidated after atomicWriteFile, got %+v err=%v", c2, err)
+	}
+
+	// 3. loginSem rejects concurrent overflow with 429
+	loginSem <- struct{}{}
+	loginSem <- struct{}{}
+	recLogin429, _ := apiCall(t, "login", map[string]string{"Password": "validpass123"}, nil, "", "")
+	<-loginSem
+	<-loginSem
+	if recLogin429.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when loginSem full, got %d", recLogin429.Code)
+	}
+
+	// Normal login works once drained
+	rec, out := apiCall(t, "login", map[string]string{"Password": "validpass123"}, nil, "", "")
+	if rec.Code != 200 {
+		t.Fatalf("login failed: %d %v", rec.Code, out)
+	}
+	cookie := rec.Result().Cookies()[0]
+	csrf := out["token"].(string)
+
+	// 4. previewSem caps concurrent previews at 2 while /api/list stays responsive
+	slowHugo := filepath.Join(tmp, "slow-hugo-sem")
+	script := `#!/bin/sh
+sleep 0.35
+mkdir -p public/p/1
+printf '<html><body>preview ok</body></html>' > public/p/1/index.html
+`
+	if err := os.WriteFile(slowHugo, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.HugoBinary = slowHugo
+
+	done := make(chan int, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			p := Post{File: "cache.md", Text: v2, Base: digest([]byte(v2))}
+			r, _ := apiCall(t, "preview", p, cookie, csrf, digest([]byte(v2)))
+			done <- r.Code
+		}()
+	}
+	time.Sleep(80 * time.Millisecond)
+	p3 := Post{File: "cache.md", Text: v2, Base: digest([]byte(v2))}
+	r3, _ := apiCall(t, "preview", p3, cookie, csrf, digest([]byte(v2)))
+	if r3.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for 3rd concurrent preview, got %d", r3.Code)
+	}
+	listRec, _ := apiCall(t, "list", map[string]any{}, cookie, csrf, "")
+	if listRec.Code != 200 {
+		t.Fatalf("expected /api/list 200 while previews running, got %d", listRec.Code)
+	}
+	for i := 0; i < 2; i++ {
+		if code := <-done; code != 200 {
+			t.Fatalf("preview %d failed with code %d", i, code)
+		}
 	}
 }

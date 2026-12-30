@@ -581,3 +581,167 @@ export function sanitizePreviewDoc(doc) {
   }
   return body.innerHTML || ''
 }
+
+function extractScalarComment(rest, isToml) {
+  let quote = null
+  for (let i = 0; i < rest.length; i++) {
+    const ch = rest[i]
+    if (quote !== null) {
+      if (quote === '"' && ch === '\\') {
+        i++
+        continue
+      }
+      if (quote === "'" && !isToml && ch === "'" && rest[i + 1] === "'") {
+        i++
+        continue
+      }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(rest[i - 1]))) {
+      return ' ' + rest.slice(i)
+    }
+  }
+  return ''
+}
+
+function withFrontField(frontEdit, key, formattedValue) {
+  const trailingNl = frontEdit.endsWith('\n')
+  const normalized = frontEdit.replaceAll('\r\n', '\n')
+  const toml = normalized.startsWith('+++\n')
+  if (!toml && !normalized.startsWith('---\n')) {
+    throw Error('请先在属性中检查文章头部。')
+  }
+  const sep = toml ? '+++' : '---'
+  const lines = (trailingNl ? normalized.slice(0, -1) : normalized).split('\n')
+  const end = findClosingDelimiterLine(lines, 1, sep)
+  if (end < 0) throw Error('请先补全文章属性。')
+
+  const keyRe = toml
+    ? new RegExp(`^\\s*(?:${key}|"${key}"|'${key}')\\s*=\\s*`, 'i')
+    : new RegExp(`^(?:${key}|"${key}"|'${key}')\\s*:\\s*`, 'i')
+  let found = false
+  const tomlState = { multi: null, bracketDepth: 0 }
+  let yamlBlockIndent = -1
+
+  for (let i = 1; i < end; i++) {
+    const line = lines[i]
+    if (toml) {
+      if (tomlState.multi === null && tomlState.bracketDepth === 0) {
+        if (/^\s*\[/.test(line)) break
+        const prefix = line.match(keyRe)
+        if (!prefix) {
+          scanTomlLineState(line, tomlState)
+          continue
+        }
+        found = true
+        const rest = line.slice(prefix[0].length)
+        let stop = i
+        let comment = ''
+        if (rest.startsWith('"""') || rest.startsWith("'''")) {
+          const delim = rest.slice(0, 3)
+          let j = i
+          let pos = prefix[0].length + 3
+          let closed = false
+          while (j < end) {
+            const cur = lines[j]
+            while (pos < cur.length) {
+              if (delim === '"""' && cur[pos] === '\\') {
+                pos += 2
+                continue
+              }
+              if (cur.startsWith(delim, pos)) {
+                stop = j
+                comment = extractScalarComment(cur.slice(pos + 3), true)
+                closed = true
+                break
+              }
+              pos++
+            }
+            if (closed) break
+            j++
+            pos = 0
+          }
+          if (!closed) throw Error(`请先检查 ${key} 字段格式。`)
+        } else {
+          comment = extractScalarComment(rest, true)
+        }
+        const keyPrefix = prefix[0].endsWith(' ') ? prefix[0] : prefix[0] + ' '
+        lines.splice(i, stop - i + 1, keyPrefix + formattedValue + comment)
+        break
+      }
+      scanTomlLineState(line, tomlState)
+    } else {
+      if (yamlBlockIndent >= 0) {
+        if (/^\s*$/.test(line)) continue
+        const indent = line.match(/^ */)[0].length
+        if (indent > yamlBlockIndent) continue
+        yamlBlockIndent = -1
+      }
+      const prefix = line.match(keyRe)
+      if (!prefix) {
+        if (/^[^\s#][^:]*:\s*[|>][+-]?\d*\s*(?:#.*)?$/.test(line)) {
+          yamlBlockIndent = line.match(/^ */)[0].length
+        }
+        continue
+      }
+      found = true
+      const rest = line.slice(prefix[0].length)
+      let stop = i
+      let comment = ''
+      if (/^[|>][+-]?\d*\s*(?:#.*)?$/.test(rest)) {
+        const baseIndent = line.match(/^ */)[0].length
+        for (let j = i + 1; j < end; j++) {
+          const nextLine = lines[j]
+          if (/^\s*$/.test(nextLine)) {
+            stop = j
+            continue
+          }
+          if (nextLine.match(/^ */)[0].length > baseIndent) {
+            stop = j
+            continue
+          }
+          break
+        }
+      } else {
+        comment = extractScalarComment(rest, false)
+      }
+      lines.splice(i, stop - i + 1, `${key}: ${formattedValue}${comment}`)
+      break
+    }
+  }
+
+  if (!found) lines.splice(1, 0, (toml ? `${key} = ` : `${key}: `) + formattedValue)
+  return lines.join('\n') + (trailingNl ? '\n' : '')
+}
+
+export function withTitle(frontEdit, title) {
+  const clean = String(title ?? '').replace(/[\r\n]+/g, ' ')
+  return withFrontField(frontEdit, 'title', JSON.stringify(clean))
+}
+
+export function withDraft(frontEdit, draft) {
+  return withFrontField(frontEdit, 'draft', draft ? 'true' : 'false')
+}
+
+export function withDate(frontEdit, isoDate) {
+  return withFrontField(frontEdit, 'date', JSON.stringify(String(isoDate || '').trim()))
+}
+
+export function parseHistoryEntry(line) {
+  const raw = String(line || '')
+  const parts = raw.trim().split(' · ')
+  if (parts.length >= 3 && /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(parts[0])) {
+    const time = parts[0]
+    const result = parts[parts.length - 1]
+    const title = parts.slice(1, -1).join(' · ')
+    const kind = (result === '已发布' || result.startsWith('已更新') || result === '已删除' || result === '已回滚') ? 'ok' : 'err'
+    return { time, title, result, kind }
+  }
+  return { time: '', title: raw, result: '', kind: 'neutral' }
+}
+

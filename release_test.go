@@ -184,3 +184,97 @@ func TestHandleTagsDeleteAtomicRollback(t *testing.T) {
 		t.Fatalf("expected failed release removed, got %v", rels)
 	}
 }
+
+func TestStageSiteDirSymlinksAndOverlays(t *testing.T) {
+	tmp, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	themeDir := filepath.Join(cfg.SiteDir, "themes", "demo")
+	if err := os.MkdirAll(themeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	targetFile := filepath.Join(themeDir, "base.html")
+	if err := os.WriteFile(targetFile, []byte("<html>theme</html>"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	internalLink := filepath.Join(themeDir, "alias.html")
+	if err := os.Symlink("base.html", internalLink); err != nil {
+		t.Fatal(err)
+	}
+	origPost := "+++\ntitle = \"Orig\"\nurl = \"/p/1/\"\n+++\nOriginal body"
+	origPath := filepath.Join(cfg.SiteDir, "content/blog/orig.md")
+	if err := os.WriteFile(origPath, []byte(origPost), 0644); err != nil {
+		t.Fatal(err)
+	}
+	pubDir := filepath.Join(cfg.SiteDir, "public")
+	if err := os.MkdirAll(pubDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pubDir, "stale.html"), []byte("stale"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	resDir := filepath.Join(cfg.SiteDir, "resources")
+	if err := os.MkdirAll(resDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(resDir, "asset.txt"), []byte("res"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	imgDir := filepath.Join(cfg.SiteDir, "static", "images")
+	if err := os.MkdirAll(imgDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(imgDir, atomicTmpPrefix+"123"), []byte("partial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	overlay := "+++\ntitle = \"Overlay\"\nurl = \"/p/1/\"\n+++\nOverlay body"
+	stageDir := filepath.Join(tmp, "stage-ok")
+	if err := os.MkdirAll(stageDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageSiteDir(cfg.SiteDir, stageDir, map[string][]byte{"content/blog/orig.md": []byte(overlay)}); err != nil {
+		t.Fatalf("stageSiteDir failed on valid internal symlink: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(stageDir, "static", "images", atomicTmpPrefix+"123")); !os.IsNotExist(err) {
+		t.Fatalf("expected atomic temp file to be skipped in stage, err=%v", err)
+	}
+
+	// Internal symlink preserved
+	linkDst, err := os.Readlink(filepath.Join(stageDir, "themes/demo/alias.html"))
+	if err != nil || linkDst != "base.html" {
+		t.Fatalf("expected internal symlink preserved, got %q err=%v", linkDst, err)
+	}
+	// Overlay written as independent file; original SITE_DIR file untouched
+	stagedPost, _ := os.ReadFile(filepath.Join(stageDir, "content/blog/orig.md"))
+	if string(stagedPost) != overlay {
+		t.Fatalf("unexpected staged overlay: %q", string(stagedPost))
+	}
+	diskPost, _ := os.ReadFile(origPath)
+	if string(diskPost) != origPost {
+		t.Fatalf("original SITE_DIR file was mutated: %q", string(diskPost))
+	}
+	// Top-level public/ skipped
+	if _, err := os.Stat(filepath.Join(stageDir, "public")); !os.IsNotExist(err) {
+		t.Fatalf("expected top-level public/ skipped in stage, err=%v", err)
+	}
+	// resources/ copied (different inode)
+	origResInfo, _ := os.Stat(filepath.Join(resDir, "asset.txt"))
+	stagedResInfo, err := os.Stat(filepath.Join(stageDir, "resources/asset.txt"))
+	if err != nil || os.SameFile(origResInfo, stagedResInfo) {
+		t.Fatalf("expected resources/ copied rather than hard-linked, err=%v", err)
+	}
+
+	// Escaping symlink must be rejected
+	outside := filepath.Join(tmp, "secret.txt")
+	os.WriteFile(outside, []byte("secret"), 0600)
+	if err := os.Symlink(outside, filepath.Join(cfg.SiteDir, "evil-link")); err != nil {
+		t.Fatal(err)
+	}
+	stageBad := filepath.Join(tmp, "stage-bad")
+	os.MkdirAll(stageBad, 0755)
+	if err := stageSiteDir(cfg.SiteDir, stageBad, nil); err == nil {
+		t.Fatal("expected stageSiteDir to reject escaping symlink")
+	}
+}

@@ -13,7 +13,11 @@ import {
   countTags,
   filterPosts,
   addTagToList,
-  removeTagFromList
+  removeTagFromList,
+  withTitle,
+  withDraft,
+  withDate,
+  parseHistoryEntry
 } from './editor.js'
 
 test('splitFrontmatter and assembleBody handle no trailing newline after delimiter', () => {
@@ -273,3 +277,62 @@ test('countTags deduplicates case-insensitively per post and across posts', () =
   assert.equal(counts.vps, 1)
   assert.equal(counts[''], undefined)
 })
+
+test('parseHistoryEntry parses publish, tag update, error with separator in title, and fallback', () => {
+  assert.deepEqual(
+    parseHistoryEntry('2026-12-30 14:20 · 斯德哥尔摩的冬日 · 已发布'),
+    { time: '2026-12-30 14:20', title: '斯德哥尔摩的冬日', result: '已发布', kind: 'ok' }
+  )
+  assert.deepEqual(
+    parseHistoryEntry('2026-12-30 14:21 · 删除标签 #随笔 · 已更新 2 篇文章'),
+    { time: '2026-12-30 14:21', title: '删除标签 #随笔', result: '已更新 2 篇文章', kind: 'ok' }
+  )
+  assert.deepEqual(
+    parseHistoryEntry('2026-12-30 14:22 · 标题 · 副题 · 构建失败'),
+    { time: '2026-12-30 14:22', title: '标题 · 副题', result: '构建失败', kind: 'err' }
+  )
+  assert.deepEqual(
+    parseHistoryEntry('2026-12-30 14:23 · 旧文章 · 已删除'),
+    { time: '2026-12-30 14:23', title: '旧文章', result: '已删除', kind: 'ok' }
+  )
+  assert.deepEqual(
+    parseHistoryEntry('2026-12-30 14:24 · 回滚至 release-20261230-060000 · 已回滚'),
+    { time: '2026-12-30 14:24', title: '回滚至 release-20261230-060000', result: '已回滚', kind: 'ok' }
+  )
+  assert.deepEqual(
+    parseHistoryEntry('自定义构建日志'),
+    { time: '', title: '自定义构建日志', result: '', kind: 'neutral' }
+  )
+})
+
+test('withTitle, withDraft, and withDate update TOML and YAML safely', () => {
+  const toml = '+++\ntitle = "Old" # keep\nnote = """\ndraft = true\n"""\n[params]\ntitle = "Nested"\n+++'
+  assert.equal(
+    withTitle(toml, 'New\nTitle'),
+    '+++\ntitle = "New Title" # keep\nnote = """\ndraft = true\n"""\n[params]\ntitle = "Nested"\n+++'
+  )
+  assert.equal(
+    withDraft(toml, false),
+    '+++\ndraft = false\ntitle = "Old" # keep\nnote = """\ndraft = true\n"""\n[params]\ntitle = "Nested"\n+++'
+  )
+  assert.equal(
+    withDate('+++\ntitle = "A"\ndate = "2020-01-01T00:00:00Z"\n+++', '2026-12-30T07:00:00Z'),
+    '+++\ntitle = "A"\ndate = "2026-12-30T07:00:00Z"\n+++'
+  )
+
+  const yaml = '---\ntitle: >\n  Line 1\n  Line 2\ndraft: true # draft note\nbody_note: |\n  date: "fake"\n---'
+  assert.equal(
+    withTitle(yaml, 'Updated "Title"'),
+    '---\ntitle: "Updated \\"Title\\""\ndraft: true # draft note\nbody_note: |\n  date: "fake"\n---'
+  )
+  assert.equal(
+    withDraft(yaml, false),
+    '---\ntitle: >\n  Line 1\n  Line 2\ndraft: false # draft note\nbody_note: |\n  date: "fake"\n---'
+  )
+  assert.equal(
+    withDate(yaml, '2026-12-30T07:00:00Z'),
+    '---\ndate: "2026-12-30T07:00:00Z"\ntitle: >\n  Line 1\n  Line 2\ndraft: true # draft note\nbody_note: |\n  date: "fake"\n---'
+  )
+})
+
+

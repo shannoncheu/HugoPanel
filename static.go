@@ -75,16 +75,38 @@ func staticHandler(mux *http.ServeMux) {
 			w.Write(body)
 		})
 	}
+	appHash := ""
 	for file, mime := range map[string]string{"app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8"} {
 		b, err := assets.ReadFile("web/" + file)
 		if err != nil {
 			log.Printf("missing embedded web/%s: %v", file, err)
 			continue
 		}
-		path := "/" + digest(b)[:16] + "/" + file
+		h := digest(b)[:16]
+		if file == "app.js" {
+			appHash = h
+		}
+		path := "/" + h + "/" + file
 		index = bytes.ReplaceAll(index, []byte("/"+file), []byte(path))
 		serve(path, mime, b, true)
 		serve("/"+file, mime, b, false)
+	}
+	if entries, err := assets.ReadDir("web"); err == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if !entry.Type().IsRegular() || !strings.HasPrefix(name, "chunk-") || !strings.HasSuffix(name, ".js") {
+				continue
+			}
+			b, err := assets.ReadFile("web/" + name)
+			if err != nil {
+				log.Printf("missing embedded web/%s: %v", name, err)
+				continue
+			}
+			serve("/"+name, "text/javascript; charset=utf-8", b, true)
+			if appHash != "" {
+				serve("/"+appHash+"/"+name, "text/javascript; charset=utf-8", b, true)
+			}
+		}
 	}
 	serve("/", "text/html; charset=utf-8", index, false)
 }

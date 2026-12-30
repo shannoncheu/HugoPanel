@@ -1,45 +1,35 @@
 import {createApp, nextTick, h} from 'vue/dist/vue.esm-bundler.js'
-import {EditorView, keymap, highlightActiveLine, drawSelection, dropCursor} from '@codemirror/view'
-import {history, defaultKeymap, historyKeymap, undo, redo} from '@codemirror/commands'
-import {syntaxHighlighting, defaultHighlightStyle, bracketMatching, indentOnInput} from '@codemirror/language'
-import {markdown} from '@codemirror/lang-markdown'
-import MarkdownIt from 'markdown-it'
-import {Files,FilePenLine,History,FileText,Search,SunMoon,SlidersHorizontal,Columns2,Maximize2,Minimize2,Undo2,Redo2,Heading1,Heading2,Heading3,Bold,Italic,Strikethrough,Code,Link2,Image,List,ListOrdered,ListChecks,TextQuote,SquareCode,Table2,Minus,FoldVertical} from 'lucide'
-import {splitFrontmatter,assembleBody,withTags,applyTool,renderMarkdown,sanitizePreviewDoc,sortPosts,dedupeTags,countTags,filterPosts,addTagToList,removeTagFromList} from './editor.js'
+import {Files,FilePenLine,History,FileText,Search,Sun,Moon,Calendar,Tag,Hash,Plus,X,Check,Copy,LogOut,ChevronRight,Menu,Ellipsis,Clock,Pencil,Trash2,RotateCcw,ExternalLink,SlidersHorizontal,Columns2,Maximize2,Minimize2,Undo2,Redo2,Heading1,Heading2,Heading3,Bold,Italic,Strikethrough,Code,Link2,Image,List,ListOrdered,ListChecks,TextQuote,SquareCode,Table2,Minus,FoldVertical} from 'lucide'
+import {splitFrontmatter,assembleBody,withTags,withTitle,withDraft,withDate,applyTool,renderMarkdown,sanitizePreviewDoc,sortPosts,dedupeTags,countTags,filterPosts,addTagToList,removeTagFromList,parseHistoryEntry} from './editor.js'
 
-let view,timer,draw,queue=Promise.resolve()
+let view,timer,draw,copyTimer,themeTimer,cmdReturnFocus=null,queue=Promise.resolve()
+const hasDraggedFiles=e=>Array.from(e?.dataTransfer?.types||[]).includes('Files')
+let cmMod,cmPromise,mdInst,mdPromise
+function loadCM(){
+ if(cmMod)return Promise.resolve(cmMod)
+ return cmPromise ||= import('./cm.js').then(m=>{cmMod=m;return m}).catch(e=>{cmPromise=null;throw e})
+}
+function loadMD(){
+ if(mdInst)return Promise.resolve(mdInst)
+ return mdPromise ||= import('./md.js').then(m=>{mdInst=m.createMarkdown();return mdInst}).catch(e=>{mdPromise=null;throw e})
+}
+
 async function hash(s){return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s))),v=>v.toString(16).padStart(2,'0')).join('')}
-const icons={Files,FilePenLine,History,FileText,Search,SunMoon,SlidersHorizontal,Columns2,Maximize2,Minimize2,Undo2,Redo2,Heading1,Heading2,Heading3,Bold,Italic,Strikethrough,Code,Link2,Image,List,ListOrdered,ListChecks,TextQuote,SquareCode,Table2,Minus,FoldVertical}
+const icons={Files,FilePenLine,History,FileText,Search,Sun,Moon,Calendar,Tag,Hash,Plus,X,Check,Copy,LogOut,ChevronRight,Menu,Ellipsis,Clock,Pencil,Trash2,RotateCcw,ExternalLink,SlidersHorizontal,Columns2,Maximize2,Minimize2,Undo2,Redo2,Heading1,Heading2,Heading3,Bold,Italic,Strikethrough,Code,Link2,Image,List,ListOrdered,ListChecks,TextQuote,SquareCode,Table2,Minus,FoldVertical}
 const Icon={props:['name'],render(){return h('svg',{class:'i',viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','stroke-width':1.75,'stroke-linecap':'round','stroke-linejoin':'round'},icons[this.name].map(([t,a])=>h(t,a)))}}
-const md=new MarkdownIt({html:false,linkify:false})
-md.renderer.rules.image=(tokens,i)=>'〔图片 · '+md.utils.escapeHtml(tokens[i].content)+'〕'
-md.renderer.rules.link_open=()=>'<span class="link">'
-md.renderer.rules.link_close=()=>'</span>'
-
-const editorExtensions=[
- drawSelection(),
- dropCursor(),
- highlightActiveLine(),
- history(),
- indentOnInput(),
- bracketMatching(),
- syntaxHighlighting(defaultHighlightStyle,{fallback:true}),
- markdown(),
- EditorView.lineWrapping,
- keymap.of([...defaultKeymap,...historyKeymap])
-]
 
 function readReloadStamp(){try{return Number(sessionStorage.getItem('panel_reloaded')||0)}catch{return 0}}
 function setReloadStamp(){try{sessionStorage.setItem('panel_reloaded',String(Date.now()))}catch{}}
 function clearReloadStamp(){try{sessionStorage.removeItem('panel_reloaded')}catch{}}
 
-function initial(){return {parts:null,frontEdit:'',startBody:'',focus:false,split:false,showMeta:false,count:0,rendered:'',tagPublish:false,tagSaving:false,tagText:'',tagError:'',selected:[],showNewTag:false,newGlobalTag:'',inlineTag:'',tagMutating:false,pendingDeleteTag:'',deleteTagError:'',
+function initial(){return {parts:null,frontEdit:'',startBody:'',titleEdit:'',focus:false,split:false,showMeta:false,count:0,rendered:'',tagPublish:false,tagSaving:false,tagText:'',tagError:'',selected:[],showNewTag:false,newGlobalTag:'',inlineTag:'',tagPopOpen:false,manageTags:false,copiedUrl:false,isDark:document.body.classList.contains('dark'),tagMutating:false,pendingDeleteTag:'',deleteTagError:'',pendingRenameTag:'',renameTagText:'',renameTagError:'',deletePostError:'',moreOpen:false,cmdOpen:false,cmdQ:'',cmdIdx:0,uploading:false,dragOver:false,pendingRollback:'',rollbackError:'',
 groups:[['Undo2','Redo2'],['Heading1','Heading2','Heading3'],['Bold','Italic','Strikethrough','Code'],['Link2','Image'],['List','ListOrdered','ListChecks','TextQuote'],['SquareCode','Table2','Minus','FoldVertical']],
-labels:{Undo2:'撤销',Redo2:'重做',Heading1:'一级标题',Heading2:'二级标题',Heading3:'三级标题',Bold:'加粗 Ctrl+B',Italic:'斜体 Ctrl+I',Strikethrough:'删除线',Code:'行内代码',Link2:'链接',Image:'图片地址',List:'无序列表',ListOrdered:'有序列表',ListChecks:'任务列表',TextQuote:'引用',SquareCode:'代码块',Table2:'表格',Minus:'分隔线',FoldVertical:'折叠详情'}}}
+labels:{Undo2:'撤销',Redo2:'重做',Heading1:'一级标题',Heading2:'二级标题',Heading3:'三级标题',Bold:'加粗 Ctrl+B',Italic:'斜体 Ctrl+I',Strikethrough:'删除线',Code:'行内代码',Link2:'链接',Image:'上传图片',List:'无序列表',ListOrdered:'有序列表',ListChecks:'任务列表',TextQuote:'引用',SquareCode:'代码块',Table2:'表格',Minus:'分隔线',FoldVertical:'折叠详情'}}}
 
 const tagActions={
  async chooseTags(publish){
   if(this.busy||this.tagMutating||this.$refs.tagsDialog?.open)return
+  this.closeTagPopover();this.moreOpen=false
   this.busy=true
   try{
    if(!await this.save(true))return
@@ -52,6 +42,16 @@ const tagActions={
    if(this.dirty()&&!this.conflict)this.scheduleSave()
   }
  },
+ isPostTag(t){const low=String(t||'').toLowerCase();return !!(this.post?.Tags||[]).some(x=>x.toLowerCase()===low)},
+ toggleTagPopover(){
+  if(this.busy||this.tagMutating||this.conflict)return
+  this.moreOpen=false
+  if(this.tagPopOpen){this.closeTagPopover();return}
+  this.tagPopOpen=true
+  this.inlineTag=''
+  nextTick(()=>this.$refs.inlineTagBox?.focus())
+ },
+ closeTagPopover(){this.tagPopOpen=false;this.inlineTag=''},
  flipTag(t){const low=t.toLowerCase();this.selected=this.selected.some(x=>x.toLowerCase()===low)?this.selected.filter(x=>x.toLowerCase()!==low):[...this.selected,t];this.tagText='';this.tagError=''},
  addTag(){
   const next=addTagToList(this.selected,this.tagText,this.tags)
@@ -67,7 +67,10 @@ const tagActions={
  toggleSidebarTagInput(){
   this.showNewTag=!this.showNewTag
   this.newGlobalTag=''
-  if(this.showNewTag)nextTick(()=>this.$refs.sidebarTagInput?.focus())
+  if(this.showNewTag){
+   this.manageTags=false
+   nextTick(()=>this.$refs.sidebarTagInput?.focus())
+  }
  },
  async createGlobalTag(){
   if(this.tagMutating||this.busy)return
@@ -82,6 +85,52 @@ const tagActions={
    this.showNewTag=false
    this.status=res.existed?`标签 #${res.tag} 已存在`:`已添加标签 #${res.tag}`
   }finally{this.tagMutating=false}
+ },
+ askRenameTag(t){
+  if(this.busy||this.tagMutating||this.$refs.renameTagDialog?.open)return
+  this.pendingRenameTag=t
+  this.renameTagText=t
+  this.renameTagError=''
+  this.$refs.renameTagDialog?.showModal()
+  nextTick(()=>{const el=this.$refs.renameTagBox;if(el){el.focus();el.select()}})
+ },
+ async confirmRenameTag(){
+  if(this.tagMutating||this.busy||!this.pendingRenameTag)return
+  const oldTag=this.pendingRenameTag
+  const newTag=this.renameTagText.trim()
+  if(!newTag){this.renameTagError='请输入新标签名';return}
+  if(newTag===oldTag){this.$refs.renameTagDialog?.close();this.pendingRenameTag='';return}
+  this.tagMutating=true
+  this.busy=true
+  this.renameTagError=''
+  let reopenPost=null
+  let doneMsg=''
+  try{
+   if(this.post&&!this.conflict&&!await this.save(true)){
+    this.renameTagError=this.err||'请先保存当前文章改动后再重命名标签'
+    return
+   }
+   const res=await this.api('tags/rename',{Tag:oldTag,NewTag:newTag})
+   if(!res){this.renameTagError=this.err||'重命名标签失败，请重试';return}
+   this.posts=sortPosts(res.posts||[])
+   this.savedTags=res.tags||[]
+   if(this.activeTag.toLowerCase()===oldTag.toLowerCase())this.activeTag=res.tag||newTag
+   this.$refs.renameTagDialog?.close()
+   this.pendingRenameTag=''
+   this.renameTagText=''
+   if(this.post&&!this.conflict){
+    const updated=this.posts.find(x=>x.File===this.post.File)
+    if(updated&&(updated.Text!==this.post.Text||updated.Base!==this.post.Base)){
+     reopenPost=updated
+    }
+   }
+   doneMsg=res.updated>0?`已重命名 #${oldTag} → #${res.tag||newTag}，更新 ${res.updated} 篇文章`:`已重命名 #${oldTag} → #${res.tag||newTag}`
+  }finally{
+   this.busy=false
+   this.tagMutating=false
+  }
+  if(reopenPost)await this.open(reopenPost,true)
+  if(doneMsg)this.status=doneMsg
  },
  askDeleteTag(t){
   if(this.busy||this.tagMutating||this.$refs.deleteTagDialog?.open)return
@@ -106,6 +155,7 @@ const tagActions={
    if(!res){this.deleteTagError=this.err||'删除标签失败，请重试';return}
    this.posts=sortPosts(res.posts||[])
    this.savedTags=res.tags||[]
+   if(!this.tags.length)this.manageTags=false
    if(this.activeTag.toLowerCase()===target.toLowerCase())this.activeTag=''
    this.$refs.deleteTagDialog?.close()
    this.pendingDeleteTag=''
@@ -137,9 +187,10 @@ const tagActions={
   }catch(e){this.frontEdit=prevFront;this.err=e.message||'移除标签失败'}
   finally{this.busy=false;if(this.dirty()&&!this.conflict)this.scheduleSave()}
  },
- async quickAddTag(){
+ async quickAddTag(rawOverride){
   if(this.busy||this.tagMutating||this.conflict||!this.post)return
-  const raw=this.inlineTag.trim()
+  const fromInput=typeof rawOverride!=='string'
+  const raw=(fromInput?this.inlineTag:rawOverride).trim()
   if(!raw)return
   this.busy=true
   const prevFront=this.frontEdit
@@ -148,22 +199,37 @@ const tagActions={
    if(this.post.BadMeta||!this.parts?.hasFront){this.err='请先修复文章头部属性后再编辑标签';return}
    const cur=this.post.Tags||[]
    const next=addTagToList(cur,raw,this.tags)
-   if(next.length===cur.length){this.inlineTag='';this.status='该标签已存在';return}
+   if(next.length===cur.length){if(fromInput)this.inlineTag='';this.status='该标签已存在';return}
    this.frontEdit=withTags(this.frontEdit,next)
    if(!await this.save(true)){this.frontEdit=prevFront;return}
-   this.inlineTag=''
+   if(fromInput)this.inlineTag=''
    this.status=`已添加标签 #${next[next.length-1]}`
   }catch(e){this.frontEdit=prevFront;this.err=e.message||'添加标签失败'}
   finally{this.busy=false;if(this.dirty()&&!this.conflict)this.scheduleSave()}
  },
+ async togglePostTag(t){
+  if(this.busy||this.tagMutating||this.conflict||!this.post)return
+  if(this.isPostTag(t))await this.quickRemoveTag(t)
+  else await this.quickAddTag(t)
+ },
  async applyTags(){
-  if(this.tagSaving||this.busy)return
+  if(this.tagSaving||this.busy||this.tagMutating)return
   this.addTag()
   this.tagSaving=true
   const prevFront=this.frontEdit
   try{
+   let nextFront=this.frontEdit
+   let needSave=false
    if(JSON.stringify(this.post.Tags||[])!==JSON.stringify(this.selected)){
-    this.frontEdit=withTags(this.frontEdit,this.selected)
+    nextFront=withTags(nextFront,this.selected)
+    needSave=true
+   }
+   if(this.tagPublish&&this.post.Draft){
+    nextFront=withDraft(nextFront,false)
+    needSave=true
+   }
+   if(needSave){
+    this.frontEdit=nextFront
     if(!await this.save(true)){
      this.frontEdit=prevFront
      throw Error(this.err||'标签暂存失败，请重试。')
@@ -177,30 +243,307 @@ const tagActions={
 }
 
 const actions={...tagActions,
- prepare(){this.parts=splitFrontmatter(this.post.Text);this.frontEdit=this.parts.frontEdit;this.startBody=this.parts.bodyStart;this.conflict=!!this.post.Conflict;this.showMeta=this.post.Title==='未命名文章';this.rendered=''},
+ prepare(){
+  this.parts=splitFrontmatter(this.post.Text)
+  this.frontEdit=this.parts.frontEdit
+  this.startBody=this.parts.bodyStart
+  this.titleEdit=this.post.Title||''
+  this.conflict=!!this.post.Conflict
+  this.showMeta=false
+  this.rendered=''
+  nextTick(()=>this.resizeTitle())
+ },
+ resizeTitle(){
+  const el=this.$refs.titleInput
+  if(!el)return
+  el.style.height='auto'
+  el.style.height=el.scrollHeight+'px'
+ },
+ onTitleInput(e){
+  if(!this.post||this.conflict||!this.parts?.hasFront||this.post.BadMeta)return
+  const raw=String(e.target.value||'').replace(/[\r\n]+/g,' ')
+  if(e.target.value!==raw)e.target.value=raw
+  this.titleEdit=raw
+  this.resizeTitle()
+  try{
+   this.frontEdit=withTitle(this.frontEdit,raw)
+   this.changed()
+  }catch(err){this.err=err.message||'更新标题失败'}
+ },
+ onTitleEnter(e){
+  if(e.isComposing||e.keyCode===229)return
+  e.preventDefault()
+  view?.focus()
+ },
+ async toggleDraft(){
+  this.moreOpen=false
+  if(this.busy||this.tagMutating||this.conflict||!this.post)return
+  if(this.post.BadMeta||!this.parts?.hasFront){this.err='请先修复文章头部属性后再修改状态';return}
+  this.busy=true
+  const prevFront=this.frontEdit
+  try{
+   if(!await this.save(true))return
+   const nextDraft=!this.post.Draft
+   this.frontEdit=withDraft(this.frontEdit,nextDraft)
+   if(!await this.save(true)){this.frontEdit=prevFront;return}
+   this.status=nextDraft?'已标记为草稿':'已取消草稿标记'
+  }catch(e){this.frontEdit=prevFront;this.err=e.message||'更新状态失败'}
+  finally{this.busy=false;if(this.dirty()&&!this.conflict)this.scheduleSave()}
+ },
+ async setTodayDate(){
+  if(this.busy||this.tagMutating||this.conflict||!this.post)return
+  if(this.post.BadMeta||!this.parts?.hasFront){this.err='请先修复文章头部属性后再修改日期';return}
+  this.busy=true
+  const prevFront=this.frontEdit
+  try{
+   if(!await this.save(true))return
+   const iso=new Date().toISOString().replace(/\.\d{3}Z$/,'Z')
+   this.frontEdit=withDate(this.frontEdit,iso)
+   if(!await this.save(true)){this.frontEdit=prevFront;return}
+   this.status='已更新日期为当前时间'
+  }catch(e){this.frontEdit=prevFront;this.err=e.message||'更新日期失败'}
+  finally{this.busy=false;if(this.dirty()&&!this.conflict)this.scheduleSave()}
+ },
+ askDiscard(){
+  this.moreOpen=false
+  if(this.busy||this.tagMutating||!this.post)return
+  this.$refs.discardDialog?.showModal()
+ },
+ async confirmDiscard(){
+  this.$refs.discardDialog?.close()
+  await this.discard()
+ },
+ askDeletePost(){
+  this.moreOpen=false
+  if(this.busy||this.tagMutating||!this.post)return
+  this.deletePostError=''
+  this.$refs.deletePostDialog?.showModal()
+ },
+ async confirmDeletePost(){
+  if(this.busy||this.tagMutating||!this.post)return
+  this.busy=true
+  this.deletePostError=''
+  const file=this.post.File
+  try{
+   clearTimeout(timer);clearTimeout(draw);clearTimeout(copyTimer)
+   if(!this.conflict&&this.dirty()&&!await this.save(true)){
+    this.deletePostError=this.err||'请先解决暂存错误后再删除'
+    return
+   }
+   const r=await this.api('delete',{...this.post},await hash(this.post.Text))
+   if(!r){this.deletePostError=this.err||'删除失败，请重试';return}
+   this.$refs.deletePostDialog?.close()
+   this.posts=this.posts.filter(x=>x.File!==file)
+   view?.destroy();view=null
+   this.post=null;this.focus=false;this.page='';this.conflict=false;this.tagPopOpen=false;this.inlineTag='';this.copiedUrl=false;this.moreOpen=false;this.tab='全部文章'
+   this.status='文章已删除'
+  }finally{this.busy=false}
+ },
  scheduleSave(){clearTimeout(timer);timer=setTimeout(()=>this.save(),1700)},
  changed(){this.status='待暂存';if(!this.busy&&!this.conflict)this.scheduleSave();clearTimeout(draw);draw=setTimeout(()=>this.renderBody(),this.split?220:160)},
  toggleSplit(){this.split=!this.split;this.renderBody();nextTick(()=>view?.requestMeasure())},
- renderBody(){if(!view)return;const body=view.state.doc.toString();this.count=body.replace(/\s/g,'').length;if(this.split)this.rendered=renderMarkdown(md,body)},
+ renderBody(){
+  if(!view)return
+  const body=view.state.doc.toString()
+  this.count=body.replace(/\s/g,'').length
+  if(!this.split)return
+  if(mdInst){
+   this.rendered=renderMarkdown(mdInst,body)
+   return
+  }
+  loadMD().then(m=>{
+   if(this.split&&view)this.rendered=renderMarkdown(m,view.state.doc.toString())
+  }).catch(()=>{this.err='分栏预览加载失败，请重试'})
+ },
  tool(name){
   if(!view)return
-  if(name==='Undo2'||name==='Redo2'){(name==='Undo2'?undo:redo)(view);view.focus();return}
+  if(name==='Undo2'||name==='Redo2'){const fn=name==='Undo2'?cmMod?.undo:cmMod?.redo;if(fn)fn(view);view.focus();return}
+  if(name==='Image'){this.$refs.imgInput?.click();return}
   const {from,to}=view.state.selection.main
   const change=applyTool(view.state.doc.toString(),from,to,name)
   view.dispatch({changes:{from:change.from,to:change.to,insert:change.insert},selection:{anchor:change.anchor,head:change.head},scrollIntoView:true});view.focus()
+ },
+ async uploadImage(file){
+  if(!file||!view||!this.post||this.page||this.conflict||this.uploading)return
+  if(!/^image\/(png|jpe?g|gif|webp)$/i.test(file.type||'')){
+   this.err='仅支持 PNG、JPEG、GIF、WebP 图片'
+   return
+  }
+  if(file.size>10*1024*1024){
+   this.err='图片大小不能超过 10 MiB'
+   return
+  }
+  const targetFile=this.post.File
+  this.uploading=true
+  this.status='上传图片中…'
+  try{
+   const fd=new FormData()
+   fd.append('file',file,file.name||'image.png')
+   const r=await fetch('/api/upload',{method:'POST',headers:{'X-CSRF':this.token},body:fd})
+   const raw=await r.text()
+   let v=null
+   try{v=raw?JSON.parse(raw):null}catch{}
+   if(!r.ok){
+    if(r.status===401)this.authExpired=true
+    throw Error(v?.error||`上传失败 (HTTP ${r.status})`)
+   }
+   if(!v?.url)throw Error('上传返回了无效结果')
+   if(!view||this.post?.File!==targetFile||this.page)return
+   const md=`![${v.alt||'图片'}](${v.url})`
+   const {from,to}=view.state.selection.main
+   view.dispatch({changes:{from,to,insert:md},selection:{anchor:from+md.length},scrollIntoView:true})
+   this.changed()
+   this.status='已插入图片'
+   this.err=''
+  }catch(e){
+   this.err=e.message||'上传图片失败'
+   this.status='上传失败'
+  }finally{this.uploading=false}
+ },
+ onImagePicked(e){
+  const file=e.target?.files?.[0]
+  if(e.target)e.target.value=''
+  if(file)this.uploadImage(file)
+ },
+ onEditorPaste(e){
+  const items=e.clipboardData?.items
+  // 仅在正文编辑器内粘贴图片时上传，标题框等其它输入框保持原生粘贴行为。
+  if(!items||this.page||this.conflict||!e.target?.closest?.('#editor'))return
+  for(const item of items){
+   if(item.kind==='file'&&/^image\/(png|jpe?g|gif|webp)$/i.test(item.type)){
+    e.preventDefault()
+    const file=item.getAsFile()
+    if(file)this.uploadImage(file)
+    return
+   }
+  }
+ },
+ onEditorDragOver(e){
+  // 只拦截来自系统的文件拖拽；编辑器内部的文本拖拽交给 CodeMirror 原生处理。
+  if(this.page||this.conflict||!hasDraggedFiles(e))return
+  e.preventDefault()
+  if(e.dataTransfer)e.dataTransfer.dropEffect='copy'
+  if(!this.dragOver)this.dragOver=true
+ },
+ onEditorDragLeave(e){
+  if(!this.dragOver)return
+  const next=e.relatedTarget
+  if(next&&e.currentTarget?.contains?.(next))return
+  this.dragOver=false
+ },
+ onEditorDrop(e){
+  this.dragOver=false
+  if(this.page||this.conflict||!hasDraggedFiles(e))return
+  e.preventDefault()
+  const file=e.dataTransfer?.files?.[0]
+  if(file&&/^image\//i.test(file.type||''))this.uploadImage(file)
+  else if(file)this.err='仅支持 PNG、JPEG、GIF、WebP 图片'
+ },
+ openCmd(){
+  if(this.busy||this.tagMutating)return
+  const active=document.activeElement
+  cmdReturnFocus=active&&active!==document.body?active:null
+  this.moreOpen=false;this.closeTagPopover();this.expanded=false
+  this.cmdQ='';this.cmdIdx=0;this.cmdOpen=true
+  nextTick(()=>this.$refs.cmdInput?.focus())
+ },
+ closeCmd(restore=false){
+  if(!this.cmdOpen)return
+  this.cmdOpen=false;this.cmdQ='';this.cmdIdx=0
+  const el=cmdReturnFocus
+  cmdReturnFocus=null
+  if(restore===true&&el?.isConnected)nextTick(()=>{if(!this.cmdOpen&&el.isConnected)el.focus({preventScroll:true})})
+ },
+ onCmdKey(e){
+  if(e.isComposing||e.keyCode===229)return
+  const len=this.cmdItems.length
+  if(e.key==='Escape'){e.preventDefault();this.closeCmd(true);return}
+  if(e.key==='ArrowDown'&&len){e.preventDefault();this.cmdIdx=(this.cmdIdx+1)%len;return}
+  if(e.key==='ArrowUp'&&len){e.preventDefault();this.cmdIdx=(this.cmdIdx-1+len)%len;return}
+  if(e.key==='Enter'&&len){e.preventDefault();this.runCmdItem(this.cmdItems[this.cmdIdx]||this.cmdItems[0])}
+ },
+ runCmdItem(item){
+  if(!item)return
+  this.closeCmd()
+  if(item.kind==='post')this.open(item.post)
+  else if(item.kind==='tag')this.go('全部文章','',item.tag)
+  else if(item.action==='new')this.create()
+  else if(item.action==='theme')this.theme()
+  else if(item.action==='drafts')this.go('草稿箱')
+  else if(item.action==='history')this.go('构建记录')
+  else if(item.action==='split')this.toggleSplit()
+  else if(item.action==='focus')this.focus=!this.focus
+ },
+ askRollback(rel){
+  if(this.busy||this.tagMutating||!rel||rel.current)return
+  this.pendingRollback=rel.name
+  this.rollbackError=''
+  this.$refs.rollbackDialog?.showModal()
+ },
+ async confirmRollback(){
+  if(this.busy||this.tagMutating||!this.pendingRollback)return
+  this.busy=true
+  this.rollbackError=''
+  const target=this.pendingRollback
+  try{
+   const res=await this.api('rollback',{Release:target})
+   if(!res){this.rollbackError=this.err||'回滚失败，请重试';return}
+   this.releases=res.releases||[]
+   if(res.history)this.history=res.history
+   this.$refs.rollbackDialog?.close()
+   this.pendingRollback=''
+   this.status=`已回滚至 ${target}`
+  }finally{this.busy=false}
  }
 }
 
 const app=createApp({
- data:()=>({...initial(),posts:[],savedTags:[],token:'',post:null,status:'',err:'',page:'',tab:'全部文章',q:'',activeTag:'',expanded:false,busy:false,conflict:false,authExpired:false,history:[],mountedAt:0}),
+ data:()=>({...initial(),posts:[],savedTags:[],token:'',publicURL:'',post:null,status:'',err:'',page:'',tab:'全部文章',q:'',activeTag:'',expanded:false,busy:false,conflict:false,authExpired:false,history:[],releases:[],mountedAt:0}),
  computed:{
   tags(){return dedupeTags(this.posts,this.savedTags)},
   tagCounts(){return countTags(this.posts)},
+  draftCount(){return this.posts.filter(p=>p.Pending||p.Draft).length},
+  readMins(){return this.count?Math.max(1,Math.ceil(this.count/350)):0},
+  livePostURL(){return (this.publicURL&&this.post&&!this.post.Draft&&!this.post.Pending&&this.post.URL)?this.publicURL+this.post.URL:''},
+  popoverTags(){const q=this.inlineTag.trim().toLowerCase();return q?this.tags.filter(t=>t.toLowerCase().includes(q)):this.tags},
+  canCreateInlineTag(){const q=this.inlineTag.trim();return !!q&&!this.tags.some(t=>t.toLowerCase()===q.toLowerCase())},
+  historyItems(){return (this.history||[]).map(parseHistoryEntry)},
   filtered(){return filterPosts(this.posts,this.tab,this.q,this.activeTag)},
-  pendingDeleteCount(){return this.pendingDeleteTag?(this.tagCounts[this.pendingDeleteTag.toLowerCase()]||0):0}
+  pendingDeleteCount(){return this.pendingDeleteTag?(this.tagCounts[this.pendingDeleteTag.toLowerCase()]||0):0},
+  cmdItems(){
+   const q=this.cmdQ.trim().toLowerCase()
+   const out=[]
+   const acts=[
+    {id:'a:new',kind:'act',action:'new',icon:'Plus',title:'新建文章',hint:'创建草稿'},
+    {id:'a:drafts',kind:'act',action:'drafts',icon:'FilePenLine',title:'前往草稿箱',hint:`${this.draftCount} 篇`},
+    {id:'a:history',kind:'act',action:'history',icon:'History',title:'查看构建记录与版本',hint:'回滚'},
+    {id:'a:theme',kind:'act',action:'theme',icon:this.isDark?'Sun':'Moon',title:this.isDark?'切换到浅色模式':'切换到深色模式',hint:'外观'}
+   ]
+   if(this.post&&!this.page){
+    acts.push({id:'a:split',kind:'act',action:'split',icon:'Columns2',title:this.split?'关闭分栏预览':'开启分栏预览',hint:'编辑'})
+    acts.push({id:'a:focus',kind:'act',action:'focus',icon:this.focus?'Minimize2':'Maximize2',title:this.focus?'退出专注模式':'进入专注模式',hint:'编辑'})
+   }
+   for(const p of this.posts){
+    if(!q||(p.Title||'').toLowerCase().includes(q)||(p.File||'').toLowerCase().includes(q)||(p.URL||'').toLowerCase().includes(q)||(p.Tags||[]).some(t=>t.toLowerCase().includes(q))){
+     out.push({id:'p:'+p.File,kind:'post',post:p,icon:'FileText',title:p.Title,hint:p.Pending?'已暂存':p.Draft?'草稿':p.URL})
+     if(out.length>=8)break
+    }
+   }
+   for(const t of this.tags){
+    if(!q||t.toLowerCase().includes(q)){
+     out.push({id:'t:'+t,kind:'tag',tag:t,icon:'Hash',title:'#'+t,hint:this.tagCounts[t.toLowerCase()]?`${this.tagCounts[t.toLowerCase()]} 篇`:'标签'})
+     if(out.length>=14)break
+    }
+   }
+   for(const a of acts){
+    if(!q||a.title.toLowerCase().includes(q)||a.hint.toLowerCase().includes(q))out.push(a)
+   }
+   return out.slice(0,16)
+  }
  },
  watch:{
-  expanded(v){document.body.classList.toggle('drawer-open',!!v)}
+  expanded(v){document.body.classList.toggle('drawer-open',!!v)},
+  cmdQ(){this.cmdIdx=0}
  },
  async mounted(){
   this.mountedAt=Date.now()
@@ -212,25 +555,68 @@ const app=createApp({
    return
   }
   this.token=s.token
+  this.publicURL=s.publicURL||''
   this.savedTags=s.tags||[]
   if(s.posts)this.posts=sortPosts(s.posts)
   else await this.refresh()
   if(!this.authExpired)clearReloadStamp()
+  document.addEventListener('pointerdown',e=>{
+   if(this.tagPopOpen&&!this.$refs.tagPopWrap?.contains(e.target))this.closeTagPopover()
+   if(this.moreOpen&&!this.$refs.moreWrap?.contains(e.target))this.moreOpen=false
+  })
+  // 文件误拖到编辑区以外时，阻止浏览器直接打开该文件而丢失未暂存内容。
+  window.addEventListener('dragover',e=>{if(hasDraggedFiles(e)&&!e.defaultPrevented)e.preventDefault()})
+  window.addEventListener('drop',e=>{if(hasDraggedFiles(e)){e.preventDefault();this.dragOver=false}})
   window.addEventListener('keydown',e=>{
+   if(this.cmdOpen){
+    if(e.isComposing||e.keyCode===229)return
+    if(e.key==='Escape'){e.preventDefault();this.closeCmd(true);return}
+    if((e.metaKey||e.ctrlKey)&&!e.altKey&&!e.shiftKey&&e.key.toLowerCase()==='k'){e.preventDefault();this.closeCmd(true)}
+    return
+   }
+   if(e.key==='Escape'&&this.moreOpen){this.moreOpen=false;return}
+   if(e.key==='Escape'&&this.tagPopOpen){this.closeTagPopover();return}
    if(e.key==='Escape'&&this.expanded){this.expanded=false;return}
-   if(this.$refs.tagsDialog?.open||this.$refs.deleteTagDialog?.open||e.altKey||e.shiftKey)return
+   if(this.$refs.tagsDialog?.open||this.$refs.deleteTagDialog?.open||this.$refs.renameTagDialog?.open||this.$refs.deletePostDialog?.open||this.$refs.discardDialog?.open||this.$refs.rollbackDialog?.open||e.altKey||e.shiftKey)return
    if((e.metaKey||e.ctrlKey)&&this.token){
     const k=e.key.toLowerCase()
     const inEditor=document.querySelector('#editor')?.contains(document.activeElement)
     if(this.post&&!this.page&&inEditor&&['b','i'].includes(k)){e.preventDefault();this.tool(k==='b'?'Bold':'Italic')}
     if(this.post&&k==='s'){e.preventDefault();if(!this.busy&&!this.conflict)this.save()}
-    if(k==='k'){e.preventDefault();this.search()}
+    if(k==='k'){e.preventDefault();this.openCmd()}
    }
   })
   window.onbeforeunload=e=>{if(this.dirty()){e.preventDefault();e.returnValue=''}}
  },
  methods:{...actions,
-  theme(){localStorage.dark=document.body.classList.toggle('dark')},
+  postStatus(p){if(p?.Pending)return {label:'已暂存',cls:'warn'};if(p?.Draft)return {label:'草稿',cls:'draft'};return {label:'已发布',cls:'ok'}},
+  async copyURL(url){
+   if(!url)return
+   let ok=false
+   try{
+    if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(url);ok=true}
+   }catch{}
+   if(!ok){
+    try{
+     const ta=document.createElement('textarea')
+     ta.value=url;ta.setAttribute('readonly','');ta.style.cssText='position:fixed;opacity:0;pointer-events:none'
+     document.body.appendChild(ta);ta.select();ok=document.execCommand('copy');ta.remove()
+    }catch{}
+   }
+   if(!ok){this.err='复制失败，请手动复制短链';return}
+   this.copiedUrl=true
+   clearTimeout(copyTimer)
+   copyTimer=setTimeout(()=>{this.copiedUrl=false},1600)
+  },
+  theme(){
+   const b=document.body
+   if(!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches){
+    b.classList.add('theme-anim')
+    clearTimeout(themeTimer)
+    themeTimer=setTimeout(()=>b.classList.remove('theme-anim'),320)
+   }
+   this.isDark=b.classList.toggle('dark');localStorage.dark=this.isDark
+  },
   async api(path,body={},rev=''){
    try{
     const r=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF':this.token,'X-Revision':rev},body:JSON.stringify(body)})
@@ -242,7 +628,7 @@ const app=createApp({
       this.authExpired=true
       if(!this.dirty()&&Date.now()-this.mountedAt>3000&&Date.now()-readReloadStamp()>5000)this.relogin()
      }
-     if(r.status===409&&['save','preview','publish'].includes(path)&&v?.error?.includes('内容已变化'))this.conflict=true
+     if(r.status===409&&['save','preview','publish','delete'].includes(path)&&v?.error?.includes('内容已变化'))this.conflict=true
      throw Error(v?.error||(r.status>=500?`服务暂时不可用 (HTTP ${r.status})`:`请求失败 (HTTP ${r.status})`))
     }
     if(v===null&&raw)throw Error('服务返回了无效响应')
@@ -250,27 +636,33 @@ const app=createApp({
    }catch(e){this.err=e.message||'请求失败';return null}
   },
   async logout(){
-   if(this.busy)return
+   if(this.busy||this.tagMutating)return
+   this.moreOpen=false;this.cmdOpen=false
    if(this.authExpired){window.onbeforeunload=null;clearReloadStamp();location.reload();return}
    if(this.dirty()&&!this.conflict&&!await this.save(true))return
    if(await this.api('logout')||this.authExpired){window.onbeforeunload=null;clearReloadStamp();location.reload()}
   },
-  relogin(){clearTimeout(timer);clearTimeout(draw);view?.destroy();view=null;this.post=null;this.page='';this.status='';this.conflict=false;this.authExpired=false;this.token='';window.onbeforeunload=null;setReloadStamp();location.reload()},
+  relogin(){clearTimeout(timer);clearTimeout(draw);clearTimeout(copyTimer);this.tagPopOpen=false;this.moreOpen=false;this.cmdOpen=false;this.inlineTag='';this.copiedUrl=false;view?.destroy();view=null;this.post=null;this.page='';this.status='';this.conflict=false;this.authExpired=false;this.token='';window.onbeforeunload=null;setReloadStamp();location.reload()},
   async refresh(){const ps=await this.api('list');if(ps)this.posts=sortPosts(ps)},
   async go(t,q='',tag='',skipSave=false){
    if(this.busy||this.tagMutating)return
    this.busy=true
    try{
     if(!skipSave&&!await this.save(true))return
-    clearTimeout(timer);clearTimeout(draw)
+    clearTimeout(timer);clearTimeout(draw);clearTimeout(copyTimer)
     view?.destroy();view=null
-    this.post=null;this.focus=false;this.page='';this.status='';this.conflict=false;this.expanded=false;this.tab=t;this.q=q;this.activeTag=tag
-    if(t==='构建记录')this.history=await this.api('history')||[]
+    this.post=null;this.focus=false;this.page='';this.status='';this.conflict=false;this.expanded=false;this.tagPopOpen=false;this.moreOpen=false;this.cmdOpen=false;this.inlineTag='';this.copiedUrl=false;this.tab=t;this.q=q;this.activeTag=tag
+    if(t==='构建记录'){
+     const [hist,rels]=await Promise.all([this.api('history'),this.api('releases')])
+     this.history=hist||[]
+     this.releases=rels||[]
+    }
    }finally{this.busy=false}
   },
-  async search(){await this.go('全部文章');await nextTick();document.querySelector('#search')?.focus()},
+  search(){this.openCmd()},
   async create(){
    if(this.busy||this.tagMutating)return
+   this.tagPopOpen=false;this.moreOpen=false;this.cmdOpen=false;this.inlineTag='';this.copiedUrl=false
    this.busy=true
    let created=null
    try{
@@ -282,19 +674,22 @@ const app=createApp({
   },
   async open(p,skipSave=false){
    if(this.busy||this.tagMutating)return
-   if(!skipSave&&this.post?.File===p.File&&!this.page){this.expanded=false;return}
+   if(!skipSave&&this.post?.File===p.File&&!this.page){this.expanded=false;this.moreOpen=false;return}
    this.busy=true
    try{
     if(!skipSave&&!await this.save(true))return
-    clearTimeout(timer);clearTimeout(draw)
+    const cm=await loadCM()
+    clearTimeout(timer);clearTimeout(draw);clearTimeout(copyTimer)
     view?.destroy();view=null
     const target=this.posts.find(x=>x.File===p.File)||p
-    this.page='';this.post=target;this.expanded=false;this.prepare();this.status=this.post.Pending?'已暂存':''
+    this.page='';this.post=target;this.expanded=false;this.tagPopOpen=false;this.moreOpen=false;this.cmdOpen=false;this.inlineTag='';this.copiedUrl=false;this.prepare();this.status=this.post.Pending?'已暂存':''
     await nextTick()
     const el=document.querySelector('#editor')
     if(!el||this.post?.File!==target.File)return
-    view=new EditorView({doc:this.startBody,parent:el,extensions:[...editorExtensions,EditorView.updateListener.of(u=>{if(u.docChanged)this.changed()})]})
+    view=cm.createEditor(this.startBody,el,()=>this.changed())
     this.renderBody();window.scrollTo(0,0)
+   }catch{
+    this.err='编辑器加载失败，请刷新重试'
    }finally{this.busy=false}
   },
   body(){return assembleBody(this.parts,this.frontEdit,view.state.doc.toString())},
@@ -302,8 +697,15 @@ const app=createApp({
   update(p){
    this.post=p;this.conflict=!!p.Conflict
    const i=this.posts.findIndex(x=>x.File===p.File)
-   if(i>=0)this.posts[i]=p;else this.posts.push(p)
-   this.posts=sortPosts(this.posts)
+   if(i>=0){
+    const prev=this.posts[i]
+    const sameMeta=prev.RawDate===p.RawDate&&prev.Date===p.Date&&prev.Title===p.Title&&prev.Pending===p.Pending&&prev.Draft===p.Draft&&prev.URL===p.URL&&JSON.stringify(prev.Tags||[])===JSON.stringify(p.Tags||[])
+    this.posts[i]=p
+    if(!sameMeta)this.posts=sortPosts(this.posts)
+   }else{
+    this.posts.push(p)
+    this.posts=sortPosts(this.posts)
+   }
   },
   save(force=false){
    clearTimeout(timer)
@@ -318,11 +720,20 @@ const app=createApp({
     if(!p){this.status='暂存失败';return false}
     if(this.post?.File!==file)return true
     this.update(p)
-    if(wasMissingFront&&!p.BadMeta&&!this.dirty()){
-     this.prepare()
-     if(view&&view.state.doc.toString()!==this.startBody){
-      view.dispatch({changes:{from:0,to:view.state.doc.length,insert:this.startBody}})
-      clearTimeout(timer)
+    if(!this.dirty()){
+     const nextParts=splitFrontmatter(p.Text)
+     if((wasMissingFront&&!p.BadMeta)||this.parts?.hasFront!==nextParts.hasFront){
+      this.prepare()
+      if(view&&view.state.doc.toString()!==this.startBody){
+       view.dispatch({changes:{from:0,to:view.state.doc.length,insert:this.startBody}})
+       clearTimeout(timer)
+      }
+     }else if(nextParts.frontEdit===this.frontEdit&&view&&view.state.doc.toString()===nextParts.bodyStart){
+      this.parts=nextParts
+     }
+     if(document.activeElement!==this.$refs.titleInput&&this.titleEdit!==p.Title){
+      this.titleEdit=p.Title||''
+      nextTick(()=>this.resizeTitle())
      }
     }
     this.status=this.dirty()?'待暂存':p.Pending?'已暂存':''
@@ -332,7 +743,8 @@ const app=createApp({
    return queue
   },
   async preview(){
-   if(this.page){this.page='';nextTick(()=>view?.requestMeasure());return}
+   this.tagPopOpen=false;this.moreOpen=false;this.inlineTag='';this.copiedUrl=false
+   if(this.page){this.page='';nextTick(()=>{view?.requestMeasure();this.resizeTitle()});return}
    if(this.busy||this.tagMutating)return
    this.busy=true
    try{
@@ -350,6 +762,7 @@ const app=createApp({
    }
   },
   async publish(){
+   this.tagPopOpen=false;this.moreOpen=false;this.inlineTag='';this.copiedUrl=false
    if(this.busy||this.tagMutating)return
    this.busy=true
    try{
@@ -358,7 +771,7 @@ const app=createApp({
     this.status='构建中'
     const p=await this.api('publish',this.post,await hash(this.post.Text))
     if(p&&this.post?.File===file)this.update(p)
-    this.status=p?(this.dirty()?'待暂存':'测试站已发布'):'发布失败'
+    this.status=p?(this.dirty()?'待暂存':'已发布'):'发布失败'
    }finally{
     this.busy=false
     if(this.dirty()&&!this.conflict)this.scheduleSave()
@@ -366,11 +779,12 @@ const app=createApp({
   },
   async discard(){
    if(this.busy||this.tagMutating||!this.post)return
+   this.tagPopOpen=false;this.moreOpen=false;this.inlineTag='';this.copiedUrl=false
    this.busy=true
    let r=null
    const file=this.post.File
    try{
-    clearTimeout(timer);clearTimeout(draw)
+    clearTimeout(timer);clearTimeout(draw);clearTimeout(copyTimer)
     r=await this.api('discard',{File:file})
     if(!r)return
     if(r.deleted){
