@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -63,7 +65,11 @@ func setupTestEnv(t *testing.T) (string, func()) {
 		os.Chdir(origWD)
 		t.Fatal(err)
 	}
-	db.SetMaxOpenConns(1)
+	if err := configureDB(db); err != nil {
+		db.Close()
+		os.Chdir(origWD)
+		t.Fatal(err)
+	}
 	for _, s := range []string{
 		"CREATE TABLE IF NOT EXISTS admin(id INTEGER PRIMARY KEY,hash BLOB)",
 		"CREATE TABLE IF NOT EXISTS drafts(file TEXT PRIMARY KEY,body TEXT,base TEXT)",
@@ -500,5 +506,191 @@ func TestTagAddAndDeleteAPI(t *testing.T) {
 	yp, err := load("y.md")
 	if err != nil || yp.Conflict || !yp.Pending || len(yp.Tags) != 1 || yp.Tags[0] != "HK" {
 		t.Fatalf("unexpected draft state after delete: %+v err=%v", yp, err)
+	}
+}
+
+func TestLoginReturnsPostsAndTagsAndGzipAPI(t *testing.T) {
+	_, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	// Seed an article large enough to trigger gzip (>= 512 bytes) and verify DB permissions
+	largeBody := strings.Repeat("这是一段用于验证 gzip 压缩的中文内容。", 40)
+	post := "+++\ntitle = \"Gzip Post\"\nurl = \"/p/1/\"\ndate = \"2025-12-01T10:00:00Z\"\ntags = [\"Alpha\"]\n+++\n" + largeBody
+	if err := os.WriteFile("site/content/blog/big.md", []byte(post), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO tags(name) VALUES(?)", "UnusedGlobal"); err != nil {
+		t.Fatal(err)
+	}
+	enforceDBPermissions(cfg.DataDir)
+
+	// Fresh setup login returns token, posts, and saved tags
+	rec, out := apiCall(t, "login", map[string]string{"Password": "validpass123"}, nil, "", "")
+	if rec.Code != 200 {
+		t.Fatalf("login failed: %d %v", rec.Code, out)
+	}
+	if out["token"] == "" {
+		t.Fatalf("expected csrf token in login response")
+	}
+	tagsRaw, ok := out["tags"].([]any)
+	if !ok || len(tagsRaw) != 1 || tagsRaw[0] != "UnusedGlobal" {
+		t.Fatalf("expected UnusedGlobal in login tags, got %#v", out["tags"])
+	}
+	postsRaw, ok := out["posts"].([]any)
+	if !ok || len(postsRaw) != 1 {
+		t.Fatalf("expected 1 post in login response, got %#v", out["posts"])
+	}
+	cookie := rec.Result().Cookies()[0]
+	csrf := out["token"].(string)
+
+	// Subsequent password login also returns tags and posts
+	rec, out2 := apiCall(t, "login", map[string]string{"Password": "validpass123"}, nil, "", "")
+	if rec.Code != 200 {
+		t.Fatalf("re-login failed: %d %v", rec.Code, out2)
+	}
+	if tags2, ok := out2["tags"].([]any); !ok || len(tags2) != 1 || tags2[0] != "UnusedGlobal" {
+		t.Fatalf("expected UnusedGlobal in re-login tags, got %#v", out2["tags"])
+	}
+	cookie = rec.Result().Cookies()[0]
+	csrf = out2["token"].(string)
+
+	// Request /api/list with Accept-Encoding: gzip -> compressed
+	reqGz := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:55531/api/list", bytes.NewReader([]byte("{}")))
+	reqGz.Host = "127.0.0.1:55531"
+	reqGz.Header.Set("Origin", "http://127.0.0.1:55531")
+	reqGz.Header.Set("Content-Type", "application/json")
+	reqGz.Header.Set("Accept-Encoding", "gzip")
+	reqGz.Header.Set("X-CSRF", csrf)
+	reqGz.AddCookie(cookie)
+	recGz := httptest.NewRecorder()
+	api(recGz, reqGz)
+	if recGz.Code != 200 || recGz.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip /api/list, got code=%d enc=%q", recGz.Code, recGz.Header().Get("Content-Encoding"))
+	}
+	zr, err := gzip.NewReader(recGz.Body)
+	if err != nil {
+		t.Fatalf("invalid gzip body: %v", err)
+	}
+	decomp, err := io.ReadAll(zr)
+	zr.Close()
+	if err != nil || !strings.Contains(string(decomp), "Gzip Post") {
+		t.Fatalf("unexpected gunzipped body: %v len=%d", err, len(decomp))
+	}
+
+	// Request /api/list with Accept-Encoding: identity -> uncompressed
+	reqPlain := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:55531/api/list", bytes.NewReader([]byte("{}")))
+	reqPlain.Host = "127.0.0.1:55531"
+	reqPlain.Header.Set("Origin", "http://127.0.0.1:55531")
+	reqPlain.Header.Set("Content-Type", "application/json")
+	reqPlain.Header.Set("Accept-Encoding", "identity")
+	reqPlain.Header.Set("X-CSRF", csrf)
+	reqPlain.AddCookie(cookie)
+	recPlain := httptest.NewRecorder()
+	api(recPlain, reqPlain)
+	if recPlain.Code != 200 || recPlain.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("expected uncompressed /api/list, got code=%d enc=%q", recPlain.Code, recPlain.Header().Get("Content-Encoding"))
+	}
+
+	// Verify WAL mode and DB file permissions 0600
+	var mode string
+	if err := db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || strings.ToLower(mode) != "wal" {
+		t.Fatalf("expected WAL journal_mode, got %q err=%v", mode, err)
+	}
+	for _, name := range []string{"wish.db", "wish.db-wal", "wish.db-shm"} {
+		if info, err := os.Stat(filepath.Join(cfg.DataDir, name)); err == nil && info.Mode().Perm() != 0600 {
+			t.Fatalf("expected %s mode 0600, got %o", name, info.Mode().Perm())
+		}
+	}
+
+	// History pruning caps rows at 200
+	for i := 0; i < 205; i++ {
+		if err := recordHistory(db, "entry"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var count int
+	if err := db.QueryRow("SELECT count(*) FROM history").Scan(&count); err != nil || count != 200 {
+		t.Fatalf("expected history pruned to 200 rows, got %d err=%v", count, err)
+	}
+}
+
+func TestUnicodeTagAddAndDelete(t *testing.T) {
+	_, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	rec, out := apiCall(t, "login", map[string]string{"Password": "validpass123"}, nil, "", "")
+	if rec.Code != 200 {
+		t.Fatalf("login failed: %d %v", rec.Code, out)
+	}
+	cookie := rec.Result().Cookies()[0]
+	csrf := out["token"].(string)
+
+	for _, tag := range []string{"CAFÉ", "Über"} {
+		rec, res := apiCall(t, "tags/add", map[string]string{"Tag": tag}, cookie, csrf, "")
+		if rec.Code != 200 || res["tag"] != tag {
+			t.Fatalf("add %q failed: %d %v", tag, rec.Code, res)
+		}
+	}
+	for _, del := range []string{"café", "über"} {
+		rec, res := apiCall(t, "tags/delete", map[string]string{"Tag": del}, cookie, csrf, "")
+		if rec.Code != 200 {
+			t.Fatalf("delete %q failed: %d %v", del, rec.Code, res)
+		}
+	}
+	remaining, err := savedTags()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("expected unicode tags deleted from SQLite, remaining=%v", remaining)
+	}
+}
+
+func TestPreviewDoesNotBlockConcurrentList(t *testing.T) {
+	tmp, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	slowHugo := filepath.Join(tmp, "slow-hugo")
+	script := `#!/bin/sh
+sleep 0.35
+mkdir -p public/p/1
+printf '<html><body>preview ok</body></html>' > public/p/1/index.html
+`
+	if err := os.WriteFile(slowHugo, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.HugoBinary = slowHugo
+
+	post := "+++\ntitle = \"Concurrent\"\nurl = \"/p/1/\"\ndate = \"2025-12-01T10:00:00Z\"\n+++\nBody\n"
+	if err := os.WriteFile("site/content/blog/c.md", []byte(post), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, out := apiCall(t, "login", map[string]string{"Password": "validpass123"}, nil, "", "")
+	if rec.Code != 200 {
+		t.Fatalf("login failed: %d %v", rec.Code, out)
+	}
+	cookie := rec.Result().Cookies()[0]
+	csrf := out["token"].(string)
+
+	previewDone := make(chan int, 1)
+	go func() {
+		p := Post{File: "c.md", Text: post, Base: digest([]byte(post))}
+		r, _ := apiCall(t, "preview", p, cookie, csrf, digest([]byte(post)))
+		previewDone <- r.Code
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+	start := time.Now()
+	listRec, _ := apiCall(t, "list", map[string]any{}, cookie, csrf, "")
+	elapsed := time.Since(start)
+	if listRec.Code != 200 {
+		t.Fatalf("concurrent list failed: %d", listRec.Code)
+	}
+	if elapsed >= 220*time.Millisecond {
+		t.Fatalf("expected /api/list not blocked by slow preview, took %v", elapsed)
+	}
+	if code := <-previewDone; code != 200 {
+		t.Fatalf("preview failed with code %d", code)
 	}
 }

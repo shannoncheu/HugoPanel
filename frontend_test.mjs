@@ -10,6 +10,7 @@ import {
   sanitizePreviewDoc,
   sortPosts,
   dedupeTags,
+  countTags,
   filterPosts,
   addTagToList,
   removeTagFromList
@@ -246,4 +247,29 @@ test('dedupeTags merges saved tags, and addTagToList/removeTagFromList work case
   assert.deepEqual(addTagToList(['Go'], '   ', []), ['Go'])
   assert.deepEqual(removeTagFromList(['Go', 'VPS'], 'vps'), ['Go'])
   assert.deepEqual(removeTagFromList(['Go', 'VPS'], 'missing'), ['Go', 'VPS'])
+})
+
+test('applyTool handles offset 0 when document starts with newline', () => {
+  const h = applyTool('\nhello', 0, 0, 'Heading1')
+  assert.equal(h.from, 0)
+  assert.equal(h.to, 0)
+  assert.equal(h.insert, '# ')
+
+  const m = applyTool('\nhello', 0, 0, 'Minus')
+  assert.equal(m.from, 0)
+  assert.equal(m.to, 0)
+  assert.equal(m.insert, '---\n\n')
+})
+
+test('countTags deduplicates case-insensitively per post and across posts', () => {
+  const posts = [
+    { Tags: ['Go', 'go', 'Hugo'] },
+    { Tags: ['hugo', 'VPS'] },
+    { Tags: [' ', 'Go'] }
+  ]
+  const counts = countTags(posts)
+  assert.equal(counts.go, 2)
+  assert.equal(counts.hugo, 2)
+  assert.equal(counts.vps, 1)
+  assert.equal(counts[''], undefined)
 })

@@ -127,3 +127,60 @@ func TestVersionedReleasesPermissionsRollbackAndRetention(t *testing.T) {
 		t.Fatalf("expected V5 body via PUBLIC_DIR, got %q err=%v", string(finalPage), err)
 	}
 }
+
+func TestHandleTagsDeleteAtomicRollback(t *testing.T) {
+	tmp, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	cfg.HugoBinary = makeStubHugo(t, tmp)
+	postV1 := "+++\ntitle = \"Tag Rollback\"\nurl = \"/p/1/\"\ndate = \"2025-12-01T10:00:00Z\"\ntags = [\"DropMe\", \"KeepMe\"]\ndraft = false\n+++\nTag rollback body\n"
+	p := Post{File: "tag.md", Text: postV1, Base: digest(nil), Title: "Tag Rollback", URL: "/p/1/"}
+	if _, err := build(context.Background(), p, false); err != nil {
+		t.Fatalf("initial publish failed: %v", err)
+	}
+	currentLink := filepath.Join(cfg.ReleasesDir, "current")
+	rel1, err := os.Readlink(currentLink)
+	if err != nil {
+		t.Fatalf("readlink current failed: %v", err)
+	}
+
+	// 1. Hugo build failure leaves SITE_DIR markdown untouched and current unchanged
+	failFlag := filepath.Join(cfg.SiteDir, "fail.flag")
+	if err := os.WriteFile(failFlag, []byte("fail"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, code, err := handleTagsDelete(context.Background(), "DropMe"); err == nil || code != 422 {
+		t.Fatalf("expected 422 on hugo build failure, got code=%d err=%v", code, err)
+	}
+	diskAfterFail, _ := os.ReadFile(filepath.Join(cfg.SiteDir, "content/blog/tag.md"))
+	if string(diskAfterFail) != postV1 {
+		t.Fatalf("expected tag.md untouched on build failure, got %q", string(diskAfterFail))
+	}
+	relAfterFail, _ := os.Readlink(currentLink)
+	if relAfterFail != rel1 {
+		t.Fatalf("expected current unchanged (%q), got %q", rel1, relAfterFail)
+	}
+	os.Remove(failFlag)
+
+	// 2. Post-switch hook failure rolls back BOTH markdown files and current symlink
+	afterReleaseSwitchHook = func(releasePath string) error {
+		return errors.New("simulated hook failure")
+	}
+	if _, code, err := handleTagsDelete(context.Background(), "DropMe"); err == nil || code != 422 {
+		t.Fatalf("expected error on hook failure, got code=%d err=%v", code, err)
+	}
+	afterReleaseSwitchHook = nil
+
+	diskAfterHook, _ := os.ReadFile(filepath.Join(cfg.SiteDir, "content/blog/tag.md"))
+	if string(diskAfterHook) != postV1 {
+		t.Fatalf("expected tag.md rolled back to original, got %q", string(diskAfterHook))
+	}
+	relAfterHook, _ := os.Readlink(currentLink)
+	if relAfterHook != rel1 {
+		t.Fatalf("expected current rolled back to %q, got %q", rel1, relAfterHook)
+	}
+	rels, _ := listReleases(cfg.ReleasesDir)
+	if len(rels) != 1 {
+		t.Fatalf("expected failed release removed, got %v", rels)
+	}
+}

@@ -371,7 +371,7 @@ export function withTags(frontEdit, tags) {
 }
 
 function lineBounds(docText, from, to) {
-  const start = docText.lastIndexOf('\n', from - 1) + 1
+  const start = from > 0 ? docText.lastIndexOf('\n', from - 1) + 1 : 0
   const endPos = Math.max(from, to - 1)
   const nlIdx = docText.indexOf('\n', endPos)
   const end = nlIdx === -1 ? docText.length : nlIdx
@@ -434,7 +434,7 @@ export function applyTool(docText, from, to, name) {
       text = ''
     }
     if (['SquareCode', 'Table2', 'Minus', 'FoldVertical'].includes(name)) {
-      const lineStart = docText.lastIndexOf('\n', from - 1) + 1
+      const lineStart = from > 0 ? docText.lastIndexOf('\n', from - 1) + 1 : 0
       const beforeOnLine = docText.slice(lineStart, from)
       if (from > 0) {
         if (beforeOnLine !== '') {
@@ -502,6 +502,21 @@ export function dedupeTags(posts, savedTags = []) {
   }
   for (const t of savedTags || []) push(t)
   return out
+}
+
+export function countTags(posts) {
+  const counts = Object.create(null)
+  for (const p of posts || []) {
+    const seenInPost = new Set()
+    for (const t of p.Tags || []) {
+      const key = String(t || '').trim().toLowerCase()
+      if (key && !seenInPost.has(key)) {
+        seenInPost.add(key)
+        counts[key] = (counts[key] || 0) + 1
+      }
+    }
+  }
+  return counts
 }
 
 export function addTagToList(list, raw, knownTags = []) {

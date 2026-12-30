@@ -109,12 +109,21 @@ func filterOutTag(tags []string, targetLow string) []string {
 	return out
 }
 
+var (
+	yamlBlockRe      = regexp.MustCompile(`^[^\s#][^:]*:\s*[|>][+-]?\d*\s*(?:#.*)?$`)
+	blankRe          = regexp.MustCompile(`^\s*$`)
+	tomlTagsRe       = regexp.MustCompile(`(?i)^\s*(?:tags|"tags"|'tags')\s*=\s*`)
+	yamlTagsRe       = regexp.MustCompile(`(?i)^(?:tags|"tags"|'tags')\s*:\s*`)
+	afterCommentRe   = regexp.MustCompile(`^\s*(?:#.*)?$`)
+	blankOrCommentRe = regexp.MustCompile(`^\s*(?:#.*)?$`)
+	seqItemRe        = regexp.MustCompile(`^(\s*)-(?:\s|$)`)
+	tomlTableRe      = regexp.MustCompile(`^\s*\[`)
+)
+
 func findClosingDelimiterLineGo(lines []string, startLine int, sep string) int {
 	isToml := sep == "+++"
 	tomlMulti := ""
 	yamlBlockIndent := -1
-	yamlBlockRe := regexp.MustCompile(`^[^\s#][^:]*:\s*[|>][+-]?\d*\s*(?:#.*)?$`)
-	blankRe := regexp.MustCompile(`^\s*$`)
 	for i := startLine; i < len(lines); i++ {
 		line := lines[i]
 		if isToml {
@@ -396,14 +405,6 @@ func rewriteFrontmatterTags(text string, newTags []string) (string, error) {
 	}
 	value := string(valBytes)
 
-	tomlTagsRe := regexp.MustCompile(`(?i)^\s*(?:tags|"tags"|'tags')\s*=\s*`)
-	yamlTagsRe := regexp.MustCompile(`(?i)^(?:tags|"tags"|'tags')\s*:\s*`)
-	yamlBlockRe := regexp.MustCompile(`^[^\s#][^:]*:\s*[|>][+-]?\d*\s*(?:#.*)?$`)
-	afterCommentRe := regexp.MustCompile(`^\s*(?:#.*)?$`)
-	blankOrCommentRe := regexp.MustCompile(`^\s*(?:#.*)?$`)
-	seqItemRe := regexp.MustCompile(`^(\s*)-(?:\s|$)`)
-	tomlTableRe := regexp.MustCompile(`^\s*\[`)
-
 	found := false
 	state := &tomlScanState{}
 	yamlBlockIndent := -1
@@ -555,32 +556,72 @@ func handleTagsAdd(rawTag string) (map[string]any, int, error) {
 	if err != nil {
 		return nil, 400, err
 	}
-	existing, err := allTags()
+	posts, err := list()
 	if err != nil {
-		return nil, 500, fmt.Errorf("读取标签失败")
-	}
-	canonical := tag
-	existed := false
-	for _, t := range existing {
-		if strings.ToLower(t) == strings.ToLower(tag) {
-			canonical = t
-			existed = true
-			break
-		}
-	}
-	if _, err := db.Exec("INSERT OR IGNORE INTO tags(name) VALUES(?)", canonical); err != nil {
-		return nil, 500, fmt.Errorf("保存标签失败")
-	}
-	enforceDBPermissions(cfg.DataDir)
-	ts, err := allTags()
-	if err != nil {
-		return nil, 500, fmt.Errorf("读取标签失败")
+		return nil, 500, fmt.Errorf("读取文章失败")
 	}
 	st, err := savedTags()
 	if err != nil {
 		return nil, 500, fmt.Errorf("读取标签失败")
 	}
-	return map[string]any{"tag": canonical, "tags": st, "allTags": ts, "existed": existed}, 200, nil
+	existing := mergeTags(posts, st)
+	canonical := tag
+	existed := false
+	tagLow := strings.ToLower(tag)
+	for _, t := range existing {
+		if strings.ToLower(t) == tagLow {
+			canonical = t
+			existed = true
+			break
+		}
+	}
+	inSaved := false
+	for _, t := range st {
+		if strings.ToLower(t) == strings.ToLower(canonical) {
+			inSaved = true
+			break
+		}
+	}
+	if !inSaved {
+		if _, err := db.Exec("INSERT OR IGNORE INTO tags(name) VALUES(?)", canonical); err != nil {
+			return nil, 500, fmt.Errorf("保存标签失败")
+		}
+		enforceDBPermissions(cfg.DataDir)
+		st = append(st, canonical)
+		if !existed {
+			existing = append(existing, canonical)
+		}
+	}
+	return map[string]any{"tag": canonical, "tags": st, "allTags": existing, "existed": existed}, 200, nil
+}
+
+func deleteTagUnicode(tx *sql.Tx, low string) error {
+	rows, err := tx.Query("SELECT name FROM tags")
+	if err != nil {
+		return err
+	}
+	var toDelete []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		if strings.ToLower(name) == low {
+			toDelete = append(toDelete, name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, name := range toDelete {
+		if _, err := tx.Exec("DELETE FROM tags WHERE name=?", name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func handleTagsDelete(ctx context.Context, rawTag string) (map[string]any, int, error) {
@@ -593,13 +634,11 @@ func handleTagsDelete(ctx context.Context, rawTag string) (map[string]any, int, 
 	if err != nil {
 		return nil, 500, fmt.Errorf("读取文章失败")
 	}
-
-	type diskChange struct {
-		file     string
-		dest     string
-		oldBytes []byte
-		newBytes []byte
+	dm, err := loadDraftMap()
+	if err != nil {
+		return nil, 500, fmt.Errorf("读取草稿失败")
 	}
+
 	type draftChange struct {
 		file     string
 		newBody  string
@@ -607,7 +646,7 @@ func handleTagsDelete(ctx context.Context, rawTag string) (map[string]any, int, 
 		sameDisk bool
 	}
 
-	var diskChanges []diskChange
+	var diskChanges []diskFileChange
 	diskNewBase := map[string]string{}
 	var draftChanges []draftChange
 	updatedFiles := map[string]bool{}
@@ -630,7 +669,7 @@ func handleTagsDelete(ctx context.Context, rawTag string) (map[string]any, int, 
 					return nil, 400, fmt.Errorf("文章 %s 标签格式无法自动更新：%s", p.Title, err.Error())
 				}
 				newBytes := []byte(rewritten)
-				diskChanges = append(diskChanges, diskChange{
+				diskChanges = append(diskChanges, diskFileChange{
 					file:     p.File,
 					dest:     dest,
 					oldBytes: diskBytes,
@@ -641,31 +680,27 @@ func handleTagsDelete(ctx context.Context, rawTag string) (map[string]any, int, 
 			}
 		}
 
-		var draftBody, draftBase string
-		dErr := db.QueryRow("SELECT body,base FROM drafts WHERE file=?", p.File).Scan(&draftBody, &draftBase)
-		if dErr == sql.ErrNoRows {
+		dr, hasDraft := dm[p.File]
+		if !hasDraft {
 			continue
 		}
-		if dErr != nil {
-			return nil, 500, fmt.Errorf("读取草稿失败")
-		}
-		newBase := draftBase
+		newBase := dr.base
 		changedDisk := false
 		if nb, ok := diskNewBase[p.File]; ok && !p.Conflict {
 			newBase = nb
 			changedDisk = true
 		}
-		dp := Post{Text: draftBody}
-		newBody := draftBody
+		dp := Post{Text: dr.body}
+		newBody := dr.body
 		if meta(&dp) == nil && containsTag(dp.Tags, low) {
-			rewritten, err := rewriteFrontmatterTags(draftBody, filterOutTag(dp.Tags, low))
+			rewritten, err := rewriteFrontmatterTags(dr.body, filterOutTag(dp.Tags, low))
 			if err != nil {
 				return nil, 400, fmt.Errorf("草稿 %s 标签格式无法自动更新：%s", p.Title, err.Error())
 			}
 			newBody = rewritten
 			updatedFiles[p.File] = true
 		}
-		if newBody != draftBody || changedDisk {
+		if newBody != dr.body || changedDisk {
 			draftChanges = append(draftChanges, draftChange{
 				file:     p.File,
 				newBody:  newBody,
@@ -675,66 +710,77 @@ func handleTagsDelete(ctx context.Context, rawTag string) (map[string]any, int, 
 		}
 	}
 
-	writtenCount := 0
-	rollbackDisk := func() {
-		for i := writtenCount - 1; i >= 0; i-- {
-			c := diskChanges[i]
-			if err := atomicWriteFile(c.dest, c.oldBytes, 0644); err != nil {
-				log.Printf("rollback tag delete failed for %s: %v", c.file, err)
+	dbFailed := false
+	commitDB := func() error {
+		tx, err := db.Begin()
+		if err != nil {
+			dbFailed = true
+			return fmt.Errorf("更新数据库失败")
+		}
+		defer tx.Rollback()
+		if err := deleteTagUnicode(tx, low); err != nil {
+			dbFailed = true
+			return fmt.Errorf("删除标签失败")
+		}
+		for _, dc := range draftChanges {
+			if dc.sameDisk {
+				if _, err := tx.Exec("DELETE FROM drafts WHERE file=?", dc.file); err != nil {
+					dbFailed = true
+					return fmt.Errorf("更新草稿失败")
+				}
+			} else {
+				if _, err := tx.Exec("UPDATE drafts SET body=?,base=? WHERE file=?", dc.newBody, dc.newBase, dc.file); err != nil {
+					dbFailed = true
+					return fmt.Errorf("更新草稿失败")
+				}
 			}
 		}
-	}
-	for _, c := range diskChanges {
-		if err := atomicWriteFile(c.dest, c.newBytes, 0644); err != nil {
-			rollbackDisk()
-			return nil, 500, fmt.Errorf("写入文章失败: %s", c.file)
+		if len(diskChanges) > 0 {
+			msg := fmt.Sprintf("%s · 删除标签 #%s · 已更新 %d 篇文章", time.Now().Format("2006-01-02 15:04"), tag, len(diskChanges))
+			if err := recordHistory(tx, msg); err != nil {
+				dbFailed = true
+				return fmt.Errorf("记录构建历史失败")
+			}
 		}
-		writtenCount++
+		if err := tx.Commit(); err != nil {
+			dbFailed = true
+			return fmt.Errorf("提交标签变更失败")
+		}
+		return nil
 	}
 
 	if len(diskChanges) > 0 && cfg.HugoBinary != "" {
-		if err := buildSite(ctx); err != nil {
-			rollbackDisk()
-			return nil, 422, err
-		}
-	}
-
-	tx, err := db.Begin()
-	if err != nil {
-		rollbackDisk()
-		return nil, 500, fmt.Errorf("更新数据库失败")
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec("DELETE FROM tags WHERE lower(name)=?", low); err != nil {
-		rollbackDisk()
-		return nil, 500, fmt.Errorf("删除标签失败")
-	}
-	for _, dc := range draftChanges {
-		if dc.sameDisk {
-			if _, err := tx.Exec("DELETE FROM drafts WHERE file=?", dc.file); err != nil {
-				rollbackDisk()
-				return nil, 500, fmt.Errorf("更新草稿失败")
+		if err := publishStagedChanges(ctx, diskChanges, commitDB); err != nil {
+			code := 422
+			if dbFailed {
+				code = 500
 			}
-		} else {
-			if _, err := tx.Exec("UPDATE drafts SET body=?,base=? WHERE file=?", dc.newBody, dc.newBase, dc.file); err != nil {
-				rollbackDisk()
-				return nil, 500, fmt.Errorf("更新草稿失败")
+			return nil, code, err
+		}
+	} else {
+		writtenCount := 0
+		rollbackDisk := func() {
+			for i := writtenCount - 1; i >= 0; i-- {
+				c := diskChanges[i]
+				if err := atomicWriteFile(c.dest, c.oldBytes, 0644); err != nil {
+					log.Printf("rollback tag delete failed for %s: %v", c.file, err)
+				}
 			}
 		}
-	}
-	if len(diskChanges) > 0 {
-		msg := fmt.Sprintf("%s · 删除标签 #%s · 已更新 %d 篇文章", time.Now().Format("2006-01-02 15:04"), tag, len(diskChanges))
-		if _, err := tx.Exec("INSERT INTO history VALUES(?)", msg); err != nil {
-			rollbackDisk()
-			return nil, 500, fmt.Errorf("记录构建历史失败")
+		for _, c := range diskChanges {
+			if err := atomicWriteFile(c.dest, c.newBytes, 0644); err != nil {
+				rollbackDisk()
+				return nil, 500, fmt.Errorf("写入文章失败: %s", c.file)
+			}
+			writtenCount++
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		rollbackDisk()
-		return nil, 500, fmt.Errorf("提交标签变更失败")
+		if err := commitDB(); err != nil {
+			rollbackDisk()
+			return nil, 500, err
+		}
+		enforceDBPermissions(cfg.DataDir)
 	}
 
-	enforceDBPermissions(cfg.DataDir)
 	updatedPosts, err := list()
 	if err != nil {
 		return nil, 500, fmt.Errorf("读取文章失败")

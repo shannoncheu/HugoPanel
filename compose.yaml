@@ -10,7 +10,7 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
-      GOMAXPROCS: "1"
+      GOMAXPROCS: ${GOMAXPROCS:-2}
       GOMEMLIMIT: 200MiB
       TZ: ${TZ:-Asia/Shanghai}
       WISH_BIND: ${WISH_BIND:-0.0.0.0}

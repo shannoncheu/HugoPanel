@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -153,6 +155,100 @@ func meta(p *Post) error {
 	return nil
 }
 
+type draftRow struct {
+	body string
+	base string
+}
+
+func configureDB(d *sql.DB) error {
+	d.SetMaxOpenConns(1)
+	for _, p := range []string{
+		"PRAGMA journal_mode=WAL",
+		"PRAGMA synchronous=NORMAL",
+		"PRAGMA busy_timeout=5000",
+	} {
+		if _, err := d.Exec(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func recordHistory(execer interface {
+	Exec(string, ...any) (sql.Result, error)
+}, msg string) error {
+	if _, err := execer.Exec("INSERT INTO history VALUES(?)", msg); err != nil {
+		return err
+	}
+	if _, err := execer.Exec("DELETE FROM history WHERE rowid NOT IN (SELECT rowid FROM history ORDER BY rowid DESC LIMIT 200)"); err != nil {
+		log.Printf("history prune failed: %v", err)
+	}
+	return nil
+}
+
+func loadDraftMap() (map[string]draftRow, error) {
+	rows, err := db.Query("SELECT file, body, base FROM drafts")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	dm := map[string]draftRow{}
+	for rows.Next() {
+		var file, body, base string
+		if err := rows.Scan(&file, &body, &base); err != nil {
+			return nil, err
+		}
+		if valid.MatchString(file) && file != "_index.md" {
+			dm[file] = draftRow{body: body, base: base}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return dm, nil
+}
+
+func loadWithDraft(siteReal, blogReal, file string, dm map[string]draftRow) (Post, error) {
+	p := Post{File: file}
+	if !valid.MatchString(file) || file == "_index.md" {
+		return p, fmt.Errorf("路径无效")
+	}
+	target := filepath.Join(blogReal, file)
+	if linfo, err := os.Lstat(target); err == nil {
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			resolved, err := resolveSymlinkTarget(target)
+			if err != nil || !isSubpath(siteReal, resolved) {
+				return p, fmt.Errorf("检测到符号链接逃逸")
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return p, err
+	}
+	if !isSubpath(blogReal, target) {
+		return p, fmt.Errorf("路径越界")
+	}
+	b, readErr := os.ReadFile(target)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return p, readErr
+	}
+	diskBase := digest(b)
+	p.Text = string(b)
+	p.Base = diskBase
+	if dr, ok := dm[file]; ok {
+		p.Text = dr.body
+		p.Base = dr.base
+		p.Pending = true
+		p.Conflict = dr.base != diskBase
+	} else if readErr != nil {
+		return p, readErr
+	}
+	if meta(&p) != nil {
+		p.Title = file
+		p.BadMeta = true
+	}
+	return p, nil
+}
+
 func load(file string) (Post, error) {
 	p := Post{File: file}
 	blogPath, e := safeBlogPath(cfg.SiteDir, file)
@@ -186,7 +282,16 @@ func load(file string) (Post, error) {
 }
 
 func list() ([]Post, error) {
-	files, e := os.ReadDir(filepath.Join(cfg.SiteDir, "content", "blog"))
+	siteReal, e := filepath.EvalSymlinks(cfg.SiteDir)
+	if e != nil {
+		return nil, e
+	}
+	siteReal = filepath.Clean(siteReal)
+	blogReal, e := validatePathWithinBase(siteReal, filepath.Join(siteReal, "content", "blog"), true, true)
+	if e != nil {
+		return nil, e
+	}
+	files, e := os.ReadDir(blogReal)
 	if e != nil {
 		return nil, e
 	}
@@ -196,28 +301,16 @@ func list() ([]Post, error) {
 			names[f.Name()] = true
 		}
 	}
-	rows, e := db.Query("SELECT file FROM drafts")
+	dm, e := loadDraftMap()
 	if e != nil {
 		return nil, e
 	}
-	for rows.Next() {
-		var s string
-		if e = rows.Scan(&s); e != nil {
-			rows.Close()
-			return nil, e
-		}
-		if valid.MatchString(s) && s != "_index.md" {
-			names[s] = true
-		}
+	for s := range dm {
+		names[s] = true
 	}
-	if e = rows.Err(); e != nil {
-		rows.Close()
-		return nil, e
-	}
-	rows.Close()
-	out := []Post{}
+	out := make([]Post, 0, len(names))
 	for n := range names {
-		p, e := load(n)
+		p, e := loadWithDraft(siteReal, blogReal, n, dm)
 		if e != nil {
 			return nil, e
 		}
@@ -270,12 +363,23 @@ func next() (int, error) {
 	if e != nil {
 		return 0, e
 	}
-	ps, e := list()
+	rows, e := db.Query("SELECT body FROM drafts")
 	if e != nil {
 		return 0, e
 	}
-	for _, p := range ps {
-		scan(p.URL)
+	defer rows.Close()
+	for rows.Next() {
+		var body string
+		if e = rows.Scan(&body); e != nil {
+			return 0, e
+		}
+		p := Post{Text: body}
+		if meta(&p) == nil {
+			scan(p.URL)
+		}
+	}
+	if e = rows.Err(); e != nil {
+		return 0, e
 	}
 	var reserved int
 	if e = db.QueryRow("SELECT coalesce(max(id),0) FROM numbers").Scan(&reserved); e != nil {
@@ -321,23 +425,55 @@ func urlConflict(file, targetURL string) (bool, error) {
 	if err != nil || conflict {
 		return conflict, err
 	}
-	ps, err := list()
+	rows, err := db.Query("SELECT body FROM drafts WHERE file!=?", file)
 	if err != nil {
 		return false, err
 	}
-	for _, q := range ps {
-		if q.File != file && q.URL == targetURL {
+	defer rows.Close()
+	for rows.Next() {
+		var body string
+		if err := rows.Scan(&body); err != nil {
+			return false, err
+		}
+		q := Post{Text: body}
+		if meta(&q) == nil && q.URL == targetURL {
 			return true, nil
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
 	}
 	return false, nil
 }
 
+func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"序列化失败"}`))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Vary", "Accept-Encoding")
+	body := raw
+	if len(raw) >= 512 && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		if _, err := zw.Write(raw); err == nil && zw.Close() == nil {
+			body = buf.Bytes()
+			w.Header().Set("Content-Encoding", "gzip")
+		}
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
 func api(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Type", "application/json")
-	reply := func(v any) { json.NewEncoder(w).Encode(v) }
-	bad := func(status int, s string) { w.WriteHeader(status); reply(map[string]string{"error": s}) }
+	reply := func(v any) { writeJSON(w, r, http.StatusOK, v) }
+	bad := func(status int, s string) { writeJSON(w, r, status, map[string]string{"error": s}) }
 	if r.URL.Path == "/api/health" {
 		reply(true)
 		return
@@ -351,8 +487,100 @@ func api(w http.ResponseWriter, r *http.Request) {
 		bad(400, "请求无效或超过 2 MiB")
 		return
 	}
+
+	if r.URL.Path == "/api/login" {
+		mu.Lock()
+		if time.Now().Before(retry) {
+			mu.Unlock()
+			bad(429, "请稍后重试")
+			return
+		}
+		var hash []byte
+		e := db.QueryRow("SELECT hash FROM admin WHERE id=1").Scan(&hash)
+		setup := e == sql.ErrNoRows
+		if e != nil && !setup {
+			mu.Unlock()
+			bad(500, "数据库错误")
+			return
+		}
+		sessionKey, _, err := sessionFor(r)
+		mu.Unlock()
+		if err != nil {
+			bad(500, "读取会话失败")
+			return
+		}
+
+		var newHash []byte
+		var authErr error
+		if setup {
+			if utf8.RuneCountInString(x.Password) < 12 || len(x.Password) > 72 {
+				bad(400, "密码需要至少 12 个字符且不超过 72 字节")
+				return
+			}
+			newHash, e = bcrypt.GenerateFromPassword([]byte(x.Password), 12)
+			if e != nil {
+				bad(500, "初始化失败")
+				return
+			}
+		} else {
+			authErr = bcrypt.CompareHashAndPassword(hash, []byte(x.Password))
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if time.Now().Before(retry) {
+			bad(429, "请稍后重试")
+			return
+		}
+		var curHash []byte
+		e = db.QueryRow("SELECT hash FROM admin WHERE id=1").Scan(&curHash)
+		curSetup := e == sql.ErrNoRows
+		if e != nil && !curSetup {
+			bad(500, "数据库错误")
+			return
+		}
+		if setup {
+			if !curSetup {
+				bad(409, "管理员密码已初始化，请使用登录")
+				return
+			}
+			if _, e = db.Exec("INSERT INTO admin VALUES(1,?)", newHash); e != nil {
+				bad(500, "初始化失败")
+				return
+			}
+		} else {
+			if curSetup || authErr != nil || !bytes.Equal(curHash, hash) {
+				failed++
+				if failed >= 5 {
+					retry = time.Now().Add(time.Minute)
+					failed = 0
+				}
+				bad(401, "密码错误")
+				return
+			}
+		}
+		failed = 0
+		csrf, e := loginSession(w, sessionKey)
+		if e != nil {
+			bad(500, "登录会话保存失败")
+			return
+		}
+		posts, _ := list()
+		st, _ := savedTags()
+		reply(map[string]any{"token": csrf, "posts": posts, "tags": st})
+		return
+	}
+
 	mu.Lock()
-	defer mu.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			mu.Unlock()
+		}
+	}
+	defer unlock()
+
 	var hash []byte
 	e := db.QueryRow("SELECT hash FROM admin WHERE id=1").Scan(&hash)
 	setup := e == sql.ErrNoRows
@@ -379,41 +607,6 @@ func api(w http.ResponseWriter, r *http.Request) {
 			st, _ = savedTags()
 		}
 		reply(map[string]any{"setup": setup, "token": token, "posts": posts, "tags": st})
-		return
-	case "/api/login":
-		if time.Now().Before(retry) {
-			bad(429, "请稍后重试")
-			return
-		}
-		if setup {
-			if utf8.RuneCountInString(x.Password) < 12 || len(x.Password) > 72 {
-				bad(400, "密码需要至少 12 个字符且不超过 72 字节")
-				return
-			}
-			hash, e = bcrypt.GenerateFromPassword([]byte(x.Password), 12)
-			if e == nil {
-				_, e = db.Exec("INSERT INTO admin VALUES(1,?)", hash)
-			}
-			if e != nil {
-				bad(500, "初始化失败")
-				return
-			}
-		} else if bcrypt.CompareHashAndPassword(hash, []byte(x.Password)) != nil {
-			failed++
-			if failed >= 5 {
-				retry = time.Now().Add(time.Minute)
-				failed = 0
-			}
-			bad(401, "密码错误")
-			return
-		}
-		failed = 0
-		csrf, e = loginSession(w, sessionKey)
-		if e != nil {
-			bad(500, "登录会话保存失败")
-			return
-		}
-		reply(map[string]string{"token": csrf})
 		return
 	}
 	if !auth || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF")), []byte(csrf)) != 1 {
@@ -578,32 +771,46 @@ func api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		preview := r.URL.Path == "/api/preview"
-		if !preview && p.Draft {
+		if preview {
+			rel := filepath.Join("content", "blog", p.File)
+			stageDir, stageErr := prepareStage(r.Context(), map[string][]byte{rel: []byte(p.Text)})
+			if stageErr != nil {
+				bad(422, stageErr.Error())
+				return
+			}
+			targetURL := p.URL
+			unlock()
+			defer os.RemoveAll(stageDir)
+			page, buildErr := runHugoPreview(r.Context(), stageDir, targetURL)
+			if buildErr != nil {
+				bad(422, buildErr.Error())
+				return
+			}
+			reply(page)
+			return
+		}
+		if p.Draft {
 			bad(400, "发布前请把 draft 改为 false")
 			return
 		}
-		page, e := build(r.Context(), p, preview)
-		if !preview {
-			result := "已发布"
-			if e != nil {
-				result = e.Error()
-			}
-			db.Exec("INSERT INTO history VALUES(?)", time.Now().Format("2006-01-02 15:04")+" · "+p.Title+" · "+result)
+		_, e = build(r.Context(), p, false)
+		result := "已发布"
+		if e != nil {
+			result = e.Error()
+		}
+		if histErr := recordHistory(db, time.Now().Format("2006-01-02 15:04")+" · "+p.Title+" · "+result); histErr != nil {
+			log.Printf("record history failed: %v", histErr)
 		}
 		if e != nil {
 			bad(422, e.Error())
 			return
 		}
-		if preview {
-			reply(page)
-		} else {
-			p, e = load(p.File)
-			if e != nil {
-				bad(500, "读取失败")
-				return
-			}
-			reply(p)
+		p, e = load(p.File)
+		if e != nil {
+			bad(500, "读取失败")
+			return
 		}
+		reply(p)
 	default:
 		bad(404, "无此接口")
 	}
@@ -623,7 +830,9 @@ func main() {
 		log.Fatal(e)
 	}
 	defer db.Close()
-	db.SetMaxOpenConns(1)
+	if e = configureDB(db); e != nil {
+		log.Fatal(e)
+	}
 	for _, s := range []string{"CREATE TABLE IF NOT EXISTS admin(id INTEGER PRIMARY KEY,hash BLOB)", "CREATE TABLE IF NOT EXISTS drafts(file TEXT PRIMARY KEY,body TEXT,base TEXT)", "CREATE TABLE IF NOT EXISTS numbers(id INTEGER PRIMARY KEY)", "CREATE TABLE IF NOT EXISTS history(msg TEXT)"} {
 		if _, e = db.Exec(s); e != nil {
 			log.Fatal(e)
