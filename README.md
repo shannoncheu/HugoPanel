@@ -51,6 +51,9 @@ HugoPanel（界面上叫「아기고양이」）是我给自己的 Hugo 博客�
 - 「构建记录」页可以看到所有构建历史和保留的版本，点「回滚」就能把线上切回去。
 - 注意：回滚只切换线上页面，**不会改动文章源文件**。之后再发布任何文章，站点会按当前的源文件重新构建。
 
+**面板自身的在线更新**
+- 侧边栏显示面板版本，有新版本时会提示，点开能看到更新了哪些提交，一键更新，失败自动回滚。需要在服务器上装一次更新助手，见下方「[在线更新](#在线更新在面板里点一下)」。
+
 **快捷键**
 
 | 按键 | 作用 |
@@ -131,7 +134,8 @@ location / {
 | `RELEASES_DIR` | `/state/releases` | 版本目录，里面是 `release-*` 和 `current`。 |
 | `HUGO_BINARY` | `/usr/local/bin/hugo` | Hugo 可执行文件，启动时会检查能不能跑。 |
 | `WISH_BIND` | 容器内 `0.0.0.0` | 监听地址。宿主机端口映射仍建议绑 `127.0.0.1`。 |
-| `WISH_TAG` | `latest` | 镜像标签，回退时填旧提交的完整 SHA。 |
+| `WISH_TAG` | `latest` | 镜像标签，回退时填旧提交的完整 SHA。在线更新会自动改写 `.env` 里的这一行。 |
+| `UPDATE_REPO` | `shannoncheu/HugoPanel` | 在线更新去哪个 GitHub 仓库查新版本。设成空字符串就关闭在线更新。 |
 
 ## 发布是怎么做的
 
@@ -162,15 +166,66 @@ state/releases/
 - 所有文件路径都会检查，拒绝 `..` 和指向站点外的符号链接。
 - 预览内容会做清理，不会执行文章里的脚本。
 
-## 备份与更新
+## 备份
 
 需要备份的只有 `state/`：`state/site` 是文章和图片，`state/data` 是数据库。
+
+## 更新
+
+每次推送到 `main`，GitHub Actions 会构建镜像并跑完整的集成测试，通过后推送 `latest` 和对应的提交 SHA 标签。服务器上有两种更新方式。
+
+### 在线更新（在面板里点一下）
+
+侧边栏底部显示当前版本号。有新版本时旁边会出现「新版本」标记，点开能看到这次要更新的提交列表，确认后点「立即更新」，面板会显示进度，重启完成后页面自动刷新。
+
+![在线更新](docs/update.gif)
+
+面板容器本身**拿不到** Docker 权限，它只会在 `state/update/request` 里写一行目标版本号。真正干活的是宿主机上的一个小助手，需要在服务器上装一次：
+
+```sh
+cd /opt/hugopanel   # 换成 compose.yaml 所在目录
+curl -fsSL https://raw.githubusercontent.com/shannoncheu/HugoPanel/main/updater/install.sh -o hugopanel-update.sh
+sudo bash hugopanel-update.sh "$PWD"
+```
+
+安装脚本会做这些事：
+
+- 把更新脚本放到 `/usr/local/lib/hugopanel/update.sh`，配置写在 `/etc/hugopanel-update.env`。
+- 注册 `hugopanel-update.path` 和 `hugopanel-update.service` 两个 systemd 单元。path 单元靠内核文件通知监听请求文件，平时不占 CPU，也不轮询。
+- 在 `state/update/` 里写一个 `agent.json`，面板据此判断助手已经装好。
+
+点「立即更新」之后的流程：
+
+1. 面板确认目标版本就是 GitHub 上最近一次构建成功的提交，并且当前没有正在进行的发布，然后写入请求文件。
+2. 助手读到请求后立刻删除它，拉取 `ghcr.io/shannoncheu/hugopanel:<完整 SHA>`，并核对镜像里记录的提交号。
+3. 备份 `.env` 为 `.env.update-bak`，把 `WISH_TAG` 改成新 SHA，执行 `docker compose up -d --wait`。
+4. 新容器通过健康检查就算成功；没通过会自动恢复 `.env` 并启动原来的版本，面板里会提示「已回滚到原版本」。
+5. 只保留最近 3 个按 SHA 打标签的镜像，旧的自动清理。
+
+几点说明：
+
+- **性能**：面板只在登录几秒后查一次 GitHub，结果在服务端缓存 10 分钟，没有后台定时任务；更新过程中的进度轮询只读本地文件。整个更新期间面板不可用的时间一般是十几秒，线上博客不受影响。
+- **安全**：助手对 `state/` 目录的读写都降权成面板的用户身份执行，不会以 root 跟随面板可以控制的符号链接；请求内容只接受 40 位十六进制的提交号。
+- 只有 GitHub Actions 发布的镜像才带版本号。本地自己 `docker build` 的镜像显示为「开发版本」，不能在线更新。
+- 第一次使用前，先用下面的手动方式更新到包含在线更新功能的版本，再安装助手。
+- 助手脚本本身有改动时，重新执行一遍安装命令即可，已有配置会被覆盖。
+
+排查问题：
+
+```sh
+systemctl status hugopanel-update.path   # 助手是否在监听
+journalctl -u hugopanel-update -e        # 最近一次更新的详细日志
+```
+
+卸载：`sudo bash hugopanel-update.sh --uninstall /opt/hugopanel`。
+
+### 手动更新
 
 ```sh
 docker compose pull && docker compose up -d --wait
 ```
 
-每次推送到 `main`，GitHub Actions 会构建镜像并跑完整的集成测试，通过后推送 `latest` 和对应的提交 SHA 标签。新版本有问题的话，在 `.env` 里把 `WISH_TAG` 改成上一个提交的完整 SHA，再执行一次上面的命令。
+用过在线更新之后，`.env` 里的 `WISH_TAG` 会是某个具体的 SHA，手动更新前先改回 `latest`。新版本有问题的话，把 `WISH_TAG` 改成上一个提交的完整 SHA（在线更新前的值保存在 `.env.update-bak` 里），再执行一次上面的命令。
 
 ## 开发
 

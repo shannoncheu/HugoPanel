@@ -2,6 +2,8 @@ services:
   panel:
     image: ghcr.io/shannoncheu/hugopanel:${WISH_TAG:-latest}
     restart: unless-stopped
+    # 留出时间让进行中的构建/发布完成后再停止（在线更新重启时同样适用）
+    stop_grace_period: 40s
     ports:
       - "127.0.0.1:55530:55530"
     volumes:
@@ -24,5 +26,7 @@ services:
       PUBLIC_DIR: ${PUBLIC_DIR:-/state/public}
       RELEASES_DIR: ${RELEASES_DIR:-/state/releases}
       HUGO_BINARY: ${HUGO_BINARY:-/usr/local/bin/hugo}
+      # 在线更新检查的 GitHub 仓库；设为空字符串可关闭
+      UPDATE_REPO: ${UPDATE_REPO-shannoncheu/HugoPanel}
     # 静态站点 Web 服务（Nginx/Caddy）可将宿主机 ./state/releases/current（或 ./state/public）以只读方式挂载。
     # 切勿将 ./state/data 暴露给静态 Web 服务。

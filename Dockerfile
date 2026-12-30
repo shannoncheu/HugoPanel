@@ -38,7 +38,8 @@ COPY *.go *.py ./
 COPY web/index.html web/style.css ./web/
 COPY --from=frontend /out/ ./web/
 COPY testdata ./testdata
-RUN CGO_ENABLED=0 go test -mod=readonly ./... && CGO_ENABLED=0 go build -mod=readonly -trimpath -o wish . && python3 session_test.py && python3 smoke.py
+ARG VERSION=dev
+RUN CGO_ENABLED=0 go test -mod=readonly ./... && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "-X main.buildVersion=${VERSION}" -o wish . && python3 session_test.py && python3 smoke.py
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata libstdc++6 wget && update-ca-certificates && rm -rf /var/lib/apt/lists/* && install -d -m 755 -o 1000 -g 1000 /state

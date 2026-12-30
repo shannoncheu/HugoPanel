@@ -1,5 +1,5 @@
 import {createApp, nextTick, h} from 'vue/dist/vue.esm-bundler.js'
-import {Files,FilePenLine,History,FileText,Search,Sun,Moon,Calendar,Tag,Hash,Plus,X,Check,Copy,LogOut,ChevronRight,Menu,Ellipsis,Clock,Pencil,Trash2,RotateCcw,ExternalLink,SlidersHorizontal,Columns2,Maximize2,Minimize2,Undo2,Redo2,Heading1,Heading2,Heading3,Bold,Italic,Strikethrough,Code,Link2,Image,List,ListOrdered,ListChecks,TextQuote,SquareCode,Table2,Minus,FoldVertical} from 'lucide'
+import {CircleArrowUp,RefreshCw,CircleCheck,CircleAlert,LoaderCircle,GitCommitHorizontal,ArrowRight,Info,Terminal,Files,FilePenLine,History,FileText,Search,Sun,Moon,Calendar,Tag,Hash,Plus,X,Check,Copy,LogOut,ChevronRight,Menu,Ellipsis,Clock,Pencil,Trash2,RotateCcw,ExternalLink,SlidersHorizontal,Columns2,Maximize2,Minimize2,Undo2,Redo2,Heading1,Heading2,Heading3,Bold,Italic,Strikethrough,Code,Link2,Image,List,ListOrdered,ListChecks,TextQuote,SquareCode,Table2,Minus,FoldVertical} from 'lucide'
 import {splitFrontmatter,assembleBody,withTags,withTitle,withDraft,withDate,applyTool,renderMarkdown,sanitizePreviewDoc,sortPosts,dedupeTags,countTags,filterPosts,addTagToList,removeTagFromList,parseHistoryEntry} from './editor.js'
 
 let view,timer,draw,copyTimer,themeTimer,cmdReturnFocus=null,queue=Promise.resolve()
@@ -15,7 +15,7 @@ function loadMD(){
 }
 
 async function hash(s){return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s))),v=>v.toString(16).padStart(2,'0')).join('')}
-const icons={Files,FilePenLine,History,FileText,Search,Sun,Moon,Calendar,Tag,Hash,Plus,X,Check,Copy,LogOut,ChevronRight,Menu,Ellipsis,Clock,Pencil,Trash2,RotateCcw,ExternalLink,SlidersHorizontal,Columns2,Maximize2,Minimize2,Undo2,Redo2,Heading1,Heading2,Heading3,Bold,Italic,Strikethrough,Code,Link2,Image,List,ListOrdered,ListChecks,TextQuote,SquareCode,Table2,Minus,FoldVertical}
+const icons={CircleArrowUp,RefreshCw,CircleCheck,CircleAlert,LoaderCircle,GitCommitHorizontal,ArrowRight,Info,Terminal,Files,FilePenLine,History,FileText,Search,Sun,Moon,Calendar,Tag,Hash,Plus,X,Check,Copy,LogOut,ChevronRight,Menu,Ellipsis,Clock,Pencil,Trash2,RotateCcw,ExternalLink,SlidersHorizontal,Columns2,Maximize2,Minimize2,Undo2,Redo2,Heading1,Heading2,Heading3,Bold,Italic,Strikethrough,Code,Link2,Image,List,ListOrdered,ListChecks,TextQuote,SquareCode,Table2,Minus,FoldVertical}
 const Icon={props:['name'],render(){return h('svg',{class:'i',viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','stroke-width':1.75,'stroke-linecap':'round','stroke-linejoin':'round'},icons[this.name].map(([t,a])=>h(t,a)))}}
 
 function readReloadStamp(){try{return Number(sessionStorage.getItem('panel_reloaded')||0)}catch{return 0}}
@@ -473,6 +473,7 @@ const actions={...tagActions,
   else if(item.action==='history')this.go('构建记录')
   else if(item.action==='split')this.toggleSplit()
   else if(item.action==='focus')this.focus=!this.focus
+  else if(item.action==='update')this.openUpdate()
  },
  askRollback(rel){
   if(this.busy||this.tagMutating||!rel||rel.current)return
@@ -497,8 +498,165 @@ const actions={...tagActions,
  }
 }
 
+// ---- 在线更新 ----
+// 面板只负责查询版本和写入更新请求；真正的拉取镜像、重启由宿主机上的更新助手完成。
+let updTimer=0,updDeadline=0,updReloadTimer=0,updBootTimer=0,updCopyTimer=0
+const UPD_ACTIVE=['queued','pulling','starting']
+const UPD_STEP={queued:0,pulling:1,starting:2,success:3}
+async function updFetch(token,path,body={},ms=10000){
+ const ctl=new AbortController()
+ const t=setTimeout(()=>ctl.abort(),ms)
+ try{
+  const r=await fetch('/api/update/'+path,{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF':token},body:JSON.stringify(body),signal:ctl.signal})
+  let v=null
+  try{v=await r.json()}catch{}
+  return {ok:r.ok&&!!v,status:r.status,data:v,error:v?.error||(r.ok?'服务返回了无效响应':r.status>=500?`服务暂时不可用 (HTTP ${r.status})`:`请求失败 (HTTP ${r.status})`)}
+ }catch{
+  return {ok:false,status:0,data:null,error:'网络连接中断'}
+ }finally{clearTimeout(t)}
+}
+async function writeClipboard(text){
+ try{if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(text);return true}}catch{}
+ try{
+  const ta=document.createElement('textarea')
+  ta.value=text;ta.setAttribute('readonly','');ta.style.cssText='position:fixed;opacity:0;pointer-events:none'
+  document.body.appendChild(ta);ta.select()
+  const ok=document.execCommand('copy');ta.remove();return ok
+ }catch{return false}
+}
+function relTime(v){
+ const t=typeof v==='number'?v*1000:Date.parse(v||'')
+ if(!t)return ''
+ const s=Math.max(0,(Date.now()-t)/1000)
+ if(s<60)return '刚刚'
+ if(s<3600)return `${Math.floor(s/60)} 分钟前`
+ if(s<86400)return `${Math.floor(s/3600)} 小时前`
+ if(s<86400*30)return `${Math.floor(s/86400)} 天前`
+ const d=new Date(t);return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
+}
+
+const updateActions={
+ relTime,
+ async updInit(){
+  const r=await updFetch(this.token,'status',{},6000)
+  if(!r.ok)return
+  this.upd={...r.data}
+  this.updAdoptTask(r.data.task)
+  if(r.data.enabled&&!r.data.dev&&this.updPhase!=='running'){
+   clearTimeout(updBootTimer)
+   updBootTimer=setTimeout(()=>{if(!this.updChecking&&!this.upd?.state)this.checkUpdate(false)},4000)
+  }
+ },
+ // 页面刷新后接上正在进行的更新，或提示尚未被处理的请求。
+ updAdoptTask(t){
+  if(!t||this.updPhase)return
+  if(t.state==='queued'&&t.stale){this.updPhase='stale';this.updTarget=t.target||'';this.updId=t.id||'';return}
+  if(UPD_ACTIVE.includes(t.state)&&!t.stale&&t.target)this.updBegin(t.target,t.id,t.state)
+ },
+ openUpdate(){
+  this.closeCmd();this.expanded=false;this.moreOpen=false;this.closeTagPopover()
+  const d=this.$refs.updateDialog
+  if(!d||d.open)return
+  this.updErr=''
+  d.showModal()
+  if(!this.updPhase&&!this.updChecking)this.checkUpdate(false)
+ },
+ closeUpdate(){this.$refs.updateDialog?.open&&this.$refs.updateDialog.close()},
+ async checkUpdate(force=false){
+  if(this.updChecking||this.updPhase==='running')return
+  clearTimeout(updBootTimer)
+  this.updChecking=true;this.updCheckErr=''
+  try{
+   const r=await updFetch(this.token,'check',{Force:!!force},20000)
+   if(!r.ok){this.updCheckErr=r.error;return}
+   this.upd={...r.data}
+   this.updAdoptTask(r.data.task)
+  }finally{this.updChecking=false}
+ },
+ async startUpdate(){
+  const target=this.upd?.latest?.sha
+  if(this.updStarting||this.updPhase||!target||!this.upd?.agent)return
+  this.updStarting=true;this.updErr=''
+  try{
+   if(this.dirty()&&!this.conflict&&!await this.save(true)){this.updErr='当前文章有未暂存的修改，暂存成功后再更新';return}
+   const r=await updFetch(this.token,'start',{Target:target},10000)
+   if(!r.ok){
+    this.updErr=r.error||'提交更新失败'
+    if(r.status===409&&String(r.error).includes('过期')){this.updStarting=false;await this.checkUpdate(true)}
+    return
+   }
+   this.upd={...this.upd,...r.data}
+   this.updBegin(target,r.data.id,'queued')
+  }finally{this.updStarting=false}
+ },
+ updBegin(target,id,state){
+  this.updTarget=target;this.updId=id||'';this.updPhase='running';this.updMsg='';this.updRolled=false;this.updRestarting=false
+  this.updStep=UPD_STEP[state]??0
+  updDeadline=Date.now()+6*60*1000
+  this.updSchedule(1200)
+ },
+ updSchedule(ms){clearTimeout(updTimer);updTimer=setTimeout(()=>this.updPoll(),ms)},
+ async updPoll(){
+  updTimer=0
+  if(this.updPhase!=='running')return
+  if(Date.now()>updDeadline){this.updPhase='timeout';return}
+  const r=await updFetch(this.token,'status',{},4000)
+  if(this.updPhase!=='running')return
+  if(!r.ok){
+   if(r.status===401){this.updPhase='failed';this.updMsg='登录状态已失效，请刷新页面后查看更新结果';return}
+   // 容器重启期间连接会断开或由反向代理返回 502/503，属于正常现象。
+   if(r.status===0||r.status>=502){this.updRestarting=true;this.updStep=Math.max(this.updStep,2);this.updSchedule(2000);return}
+   this.updSchedule(3000);return
+  }
+  const s=r.data
+  this.upd={...this.upd,...s}
+  if(s.current===this.updTarget){this.updDone();return}
+  const t=s.task
+  if(t&&(!this.updId||!t.id||t.id===this.updId)){
+   if(t.state==='failed'||t.state==='rolledback'){this.updPhase='failed';this.updRolled=t.state==='rolledback';this.updMsg=t.message||'';return}
+   if(t.state==='success'){this.updDone();return}
+   if(t.state==='queued'&&t.stale){this.updPhase='stale';return}
+   this.updStep=Math.max(this.updStep,UPD_STEP[t.state]??0)
+  }
+  this.updRestarting=false
+  this.updSchedule(1500)
+ },
+ updDone(){
+  clearTimeout(updTimer);updTimer=0
+  this.updPhase='success';this.updStep=3;this.updRestarting=false
+  this.upd={...this.upd,state:'uptodate'}
+  clearTimeout(updReloadTimer)
+  if(!this.dirty())updReloadTimer=setTimeout(()=>{if(!this.dirty())location.reload()},1800)
+ },
+ async cancelUpdate(){
+  if(this.updStarting)return
+  this.updStarting=true;this.updErr=''
+  try{
+   const r=await updFetch(this.token,'cancel',{},8000)
+   if(!r.ok){
+    if(r.status===409&&this.updTarget){this.updBegin(this.updTarget,this.updId,'pulling');return}
+    this.updErr=r.error;return
+   }
+   this.upd={...this.upd,...r.data}
+   this.updPhase='';this.updTarget='';this.updId=''
+  }finally{this.updStarting=false}
+ },
+ updReset(){
+  clearTimeout(updTimer);updTimer=0
+  this.updPhase='';this.updMsg='';this.updErr='';this.updRolled=false
+  this.checkUpdate(true)
+ },
+ reloadNow(){clearTimeout(updReloadTimer);location.reload()},
+ async copyUpdCmd(text){
+  if(!await writeClipboard(text)){this.updErr='复制失败，请手动选择命令复制';return}
+  this.updCopied=text
+  clearTimeout(updCopyTimer)
+  updCopyTimer=setTimeout(()=>{this.updCopied=''},1600)
+ }
+}
+
 const app=createApp({
- data:()=>({...initial(),posts:[],savedTags:[],token:'',publicURL:'',post:null,status:'',err:'',page:'',tab:'全部文章',q:'',activeTag:'',expanded:false,busy:false,conflict:false,authExpired:false,history:[],releases:[],mountedAt:0}),
+ data:()=>({...initial(),posts:[],savedTags:[],token:'',publicURL:'',post:null,status:'',err:'',page:'',tab:'全部文章',q:'',activeTag:'',expanded:false,busy:false,conflict:false,authExpired:false,history:[],releases:[],mountedAt:0,upd:null,updChecking:false,updCheckErr:'',updPhase:'',updStep:0,updTarget:'',updId:'',updMsg:'',updErr:'',updRolled:false,updRestarting:false,updStarting:false,updCopied:''}),
  computed:{
   tags(){return dedupeTags(this.posts,this.savedTags)},
   tagCounts(){return countTags(this.posts)},
@@ -509,6 +667,27 @@ const app=createApp({
   canCreateInlineTag(){const q=this.inlineTag.trim();return !!q&&!this.tags.some(t=>t.toLowerCase()===q.toLowerCase())},
   historyItems(){return (this.history||[]).map(parseHistoryEntry)},
   filtered(){return filterPosts(this.posts,this.tab,this.q,this.activeTag)},
+  updView(){
+   if(this.updPhase)return this.updPhase
+   const u=this.upd
+   if(this.updChecking&&!u?.state)return 'loading'
+   if(!u)return this.updCheckErr?'error':'loading'
+   if(!u.enabled)return 'disabled'
+   if(u.dev)return 'dev'
+   if(this.updCheckErr&&!u.state)return 'error'
+   if(!u.state||u.state==='unknown')return u.error?'error':'loading'
+   return u.state
+  },
+  updInstallCmd(){
+   const repo=this.upd?.repo||'shannoncheu/HugoPanel'
+   return `curl -fsSL https://raw.githubusercontent.com/${repo}/main/updater/install.sh -o hugopanel-update.sh\nsudo bash hugopanel-update.sh /opt/hugopanel`
+  },
+  updBadge(){
+   if(this.updPhase==='running')return 'busy'
+   if(this.updPhase==='success')return 'done'
+   if(this.updPhase==='failed'||this.updPhase==='timeout'||this.updPhase==='stale')return 'err'
+   return this.upd?.state==='available'?'new':''
+  },
   pendingDeleteCount(){return this.pendingDeleteTag?(this.tagCounts[this.pendingDeleteTag.toLowerCase()]||0):0},
   cmdItems(){
    const q=this.cmdQ.trim().toLowerCase()
@@ -517,6 +696,7 @@ const app=createApp({
     {id:'a:new',kind:'act',action:'new',icon:'Plus',title:'新建文章',hint:'创建草稿'},
     {id:'a:drafts',kind:'act',action:'drafts',icon:'FilePenLine',title:'前往草稿箱',hint:`${this.draftCount} 篇`},
     {id:'a:history',kind:'act',action:'history',icon:'History',title:'查看构建记录与版本',hint:'回滚'},
+    {id:'a:update',kind:'act',action:'update',icon:'CircleArrowUp',title:'检查面板更新',hint:this.upd?.state==='available'?'有新版本':'版本'},
     {id:'a:theme',kind:'act',action:'theme',icon:this.isDark?'Sun':'Moon',title:this.isDark?'切换到浅色模式':'切换到深色模式',hint:'外观'}
    ]
    if(this.post&&!this.page){
@@ -577,7 +757,7 @@ const app=createApp({
    if(e.key==='Escape'&&this.moreOpen){this.moreOpen=false;return}
    if(e.key==='Escape'&&this.tagPopOpen){this.closeTagPopover();return}
    if(e.key==='Escape'&&this.expanded){this.expanded=false;return}
-   if(this.$refs.tagsDialog?.open||this.$refs.deleteTagDialog?.open||this.$refs.renameTagDialog?.open||this.$refs.deletePostDialog?.open||this.$refs.discardDialog?.open||this.$refs.rollbackDialog?.open||e.altKey||e.shiftKey)return
+   if(this.$refs.tagsDialog?.open||this.$refs.deleteTagDialog?.open||this.$refs.renameTagDialog?.open||this.$refs.deletePostDialog?.open||this.$refs.discardDialog?.open||this.$refs.rollbackDialog?.open||this.$refs.updateDialog?.open||e.altKey||e.shiftKey)return
    if((e.metaKey||e.ctrlKey)&&this.token){
     const k=e.key.toLowerCase()
     const inEditor=document.querySelector('#editor')?.contains(document.activeElement)
@@ -587,22 +767,13 @@ const app=createApp({
    }
   })
   window.onbeforeunload=e=>{if(this.dirty()){e.preventDefault();e.returnValue=''}}
+  if(!this.authExpired)this.updInit()
  },
- methods:{...actions,
+ methods:{...actions,...updateActions,
   postStatus(p){if(p?.Pending)return {label:'已暂存',cls:'warn'};if(p?.Draft)return {label:'草稿',cls:'draft'};return {label:'已发布',cls:'ok'}},
   async copyURL(url){
    if(!url)return
-   let ok=false
-   try{
-    if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(url);ok=true}
-   }catch{}
-   if(!ok){
-    try{
-     const ta=document.createElement('textarea')
-     ta.value=url;ta.setAttribute('readonly','');ta.style.cssText='position:fixed;opacity:0;pointer-events:none'
-     document.body.appendChild(ta);ta.select();ok=document.execCommand('copy');ta.remove()
-    }catch{}
-   }
+   const ok=await writeClipboard(url)
    if(!ok){this.err='复制失败，请手动复制短链';return}
    this.copiedUrl=true
    clearTimeout(copyTimer)

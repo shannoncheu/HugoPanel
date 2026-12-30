@@ -631,6 +631,10 @@ func api(w http.ResponseWriter, r *http.Request) {
 		handleUpload(w, r)
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, "/api/update/") {
+		handleUpdate(w, r)
+		return
+	}
 	if err := verifyRequest(r, cfg); err != nil {
 		bad(403, err.Error())
 		return
