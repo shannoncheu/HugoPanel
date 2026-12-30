@@ -39,7 +39,6 @@ var assets embed.FS
 var db *sql.DB
 var mu sync.Mutex
 var loginSem = make(chan struct{}, 2)
-var previewSem = make(chan struct{}, 2)
 var gzipPool = sync.Pool{
 	New: func() any {
 		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
@@ -741,25 +740,8 @@ func api(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.URL.Path == "/api/preview" {
-		select {
-		case previewSem <- struct{}{}:
-			defer func() { <-previewSem }()
-		default:
-			bad(429, "预览请求过多，请稍后重试")
-			return
-		}
-	}
-
 	mu.Lock()
-	locked := true
-	unlock := func() {
-		if locked {
-			locked = false
-			mu.Unlock()
-		}
-	}
-	defer unlock()
+	defer mu.Unlock()
 
 	var hash []byte
 	e := db.QueryRow("SELECT hash FROM admin WHERE id=1").Scan(&hash)
@@ -1016,7 +998,7 @@ func api(w http.ResponseWriter, r *http.Request) {
 			enforceDBPermissions(cfg.DataDir)
 		}
 		reply(map[string]any{"deleted": true, "file": x.File})
-	case "/api/save", "/api/preview", "/api/publish":
+	case "/api/save", "/api/publish":
 		if !valid.MatchString(x.File) || x.File == "_index.md" {
 			bad(400, "路径无效")
 			return
@@ -1068,30 +1050,11 @@ func api(w http.ResponseWriter, r *http.Request) {
 			bad(409, "短链已占用")
 			return
 		}
-		preview := r.URL.Path == "/api/preview"
-		if preview {
-			rel := filepath.Join("content", "blog", p.File)
-			stageDir, stageErr := prepareStage(r.Context(), map[string][]byte{rel: []byte(p.Text)})
-			if stageErr != nil {
-				bad(422, stageErr.Error())
-				return
-			}
-			targetURL := p.URL
-			unlock()
-			defer os.RemoveAll(stageDir)
-			page, buildErr := runHugoPreview(r.Context(), stageDir, targetURL)
-			if buildErr != nil {
-				bad(422, buildErr.Error())
-				return
-			}
-			reply(page)
-			return
-		}
 		if p.Draft {
 			bad(400, "发布前请把 draft 改为 false")
 			return
 		}
-		_, e = build(r.Context(), p, false)
+		e = build(r.Context(), p)
 		result := "已发布"
 		if e != nil {
 			result = e.Error()

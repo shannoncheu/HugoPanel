@@ -106,13 +106,12 @@ window.panelStatus = fetch('/api/status',{method:'POST',headers:{'Content-Type':
   <button type="button" class="icon-btn" @click="theme" :title="isDark?'切换到浅色':'切换到深色'" :aria-label="isDark?'切换到浅色':'切换到深色'"><icon :name="isDark?'Sun':'Moon'"></icon></button>
   <span class="h-sep"></span>
   <template v-if="post">
-    <button type="button" class="ghost-btn" @click="save()" :disabled="busy||tagMutating||!!page||conflict">暂存</button>
-    <button type="button" class="ghost-btn" @click="preview" :disabled="busy||tagMutating">{{page?'返回编辑':busy?'处理中…':''}}<template v-if="!page&&!busy"><span class="optional">Hugo </span>预览</template></button>
-    <button type="button" class="primary" @click="chooseTags(true)" :disabled="!!page||busy||tagMutating||conflict">发布</button>
+    <button type="button" class="ghost-btn" @click="save()" :disabled="busy||tagMutating||conflict">暂存</button>
+    <button type="button" class="primary" @click="chooseTags(true)" :disabled="busy||tagMutating||conflict">发布</button>
     <div class="more-wrap" ref="moreWrap">
       <button type="button" class="icon-btn" :class="{on:moreOpen}" aria-label="更多操作" title="更多操作" :disabled="busy||tagMutating" @click="moreOpen=!moreOpen"><icon name="Ellipsis"></icon></button>
       <div v-if="moreOpen" class="more-menu" role="menu">
-        <button type="button" class="menu-item" role="menuitem" :disabled="!!page||conflict||post.BadMeta||!parts?.hasFront" @click="toggleDraft">
+        <button type="button" class="menu-item" role="menuitem" :disabled="conflict||post.BadMeta||!parts?.hasFront" @click="toggleDraft">
           <icon name="FilePenLine"></icon><span>{{post.Draft?'取消草稿标记':'转为草稿'}}</span>
         </button>
         <button type="button" class="menu-item" role="menuitem" :disabled="!post.Pending" @click="askDiscard">
@@ -131,15 +130,15 @@ window.panelStatus = fetch('/api/status',{method:'POST',headers:{'Content-Type':
 <main>
   <div v-if="authExpired" class="conflict auth-banner" role="alert"><span>登录会话已失效（请确认浏览器 Cookie 与反向代理配置），请复制未保存的内容后重新登录。</span><button type="button" @click="relogin">重新登录</button></div>
 
-  <article v-if="post" :class="{wide:split&&!page}">
-    <textarea v-if="!page&&!conflict&&parts?.hasFront&&!post.BadMeta" ref="titleInput" class="title-input" rows="1" :value="titleEdit" placeholder="输入文章标题…" aria-label="文章标题" @input="onTitleInput" @keydown.enter="onTitleEnter"></textarea>
+  <article v-if="post" :class="{wide:split}">
+    <textarea v-if="!conflict&&parts?.hasFront&&!post.BadMeta" ref="titleInput" class="title-input" rows="1" :value="titleEdit" placeholder="输入文章标题…" aria-label="文章标题" @input="onTitleInput" @keydown.enter="onTitleEnter"></textarea>
     <h1 v-else>{{post.Title}}</h1>
     <div class="props">
       <div class="prop-row">
         <div class="prop-key"><icon name="Calendar"></icon><span>日期</span></div>
         <div class="prop-val">
           <span class="tnum prop-date">{{post.Date}}</span>
-          <button v-if="!page&&!conflict&&parts?.hasFront&&!post.BadMeta" type="button" class="prop-mini-btn" title="更新文章日期为当前时间" :disabled="busy||tagMutating" @click="setTodayDate"><icon name="Clock"></icon><span>设为现在</span></button>
+          <button v-if="!conflict&&parts?.hasFront&&!post.BadMeta" type="button" class="prop-mini-btn" title="更新文章日期为当前时间" :disabled="busy||tagMutating" @click="setTodayDate"><icon name="Clock"></icon><span>设为现在</span></button>
           <span class="badge" :class="postStatus(post).cls"><span class="dot"></span>{{postStatus(post).label}}</span>
         </div>
       </div>
@@ -160,12 +159,11 @@ window.panelStatus = fetch('/api/status',{method:'POST',headers:{'Content-Type':
             <span class="tag-chip" v-for="t in post.Tags" :key="t">
               <span class="hash">#</span>
               <span class="tag-name">{{t}}</span>
-              <button v-if="!page" type="button" class="tag-chip-x" :disabled="busy||tagMutating||conflict" :aria-label="'移除标签 '+t" :title="'移除 '+t" @click="quickRemoveTag(t)"><icon name="X"></icon></button>
+              <button type="button" class="tag-chip-x" :disabled="busy||tagMutating||conflict" :aria-label="'移除标签 '+t" :title="'移除 '+t" @click="quickRemoveTag(t)"><icon name="X"></icon></button>
             </span>
-            <button v-if="!page" type="button" class="tag-add-btn" :class="{open:tagPopOpen}" :disabled="busy||tagMutating||conflict" @click="toggleTagPopover"><icon name="Plus"></icon><span>{{(post.Tags&&post.Tags.length)?'添加':'添加标签'}}</span></button>
-            <span v-else-if="!(post.Tags&&post.Tags.length)" class="muted prop-empty">未设置</span>
+            <button type="button" class="tag-add-btn" :class="{open:tagPopOpen}" :disabled="busy||tagMutating||conflict" @click="toggleTagPopover"><icon name="Plus"></icon><span>{{(post.Tags&&post.Tags.length)?'添加':'添加标签'}}</span></button>
           </div>
-          <div v-if="tagPopOpen&&!page" class="tag-popover" role="dialog" aria-label="快速编辑标签">
+          <div v-if="tagPopOpen" class="tag-popover" role="dialog" aria-label="快速编辑标签">
             <div class="pop-input-wrap">
               <icon name="Hash"></icon>
               <input ref="inlineTagBox" v-model="inlineTag" placeholder="搜索或输入新标签，回车添加" maxlength="80" :disabled="busy||tagMutating||conflict" @keydown.enter="onTagEnter($event,'inline')" @keydown.escape.stop="closeTagPopover">
@@ -230,8 +228,7 @@ window.panelStatus = fetch('/api/status',{method:'POST',headers:{'Content-Type':
 
     <input ref="imgInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden @change="onImagePicked">
 
-    <template v-if="!page">
-      <div class="editor-bar">
+    <div class="editor-bar">
         <div class="format" aria-label="格式工具栏">
           <template v-for="(g,gi) in groups" :key="gi">
             <button type="button" v-for="i in g" :key="i" :aria-label="labels[i]" :title="labels[i]" :disabled="i==='Image'&&uploading" @mousedown.prevent @click="tool(i)"><icon :name="i"></icon></button>
@@ -240,7 +237,7 @@ window.panelStatus = fetch('/api/status',{method:'POST',headers:{'Content-Type':
         </div>
         <div class="view-modes">
           <button type="button" @click="showMeta=!showMeta" :class="{on:showMeta}" :disabled="!parts?.hasFront"><icon name="SlidersHorizontal"></icon><span>属性</span></button>
-          <button type="button" :class="{on:split}" @click="toggleSplit"><icon name="Columns2"></icon><span>分栏</span></button>
+          <button type="button" :class="{on:split}" @pointerenter="preloadSplit" @focus="preloadSplit" @click="toggleSplit"><icon name="Columns2"></icon><span>分栏</span></button>
           <button type="button" class="optional" :class="{on:focus}" @click="focus=!focus" :title="focus?'退出专注':'专注写作'" :aria-label="focus?'退出专注':'专注写作'"><icon :name="focus?'Minimize2':'Maximize2'"></icon></button>
         </div>
       </div>
@@ -254,12 +251,9 @@ window.panelStatus = fetch('/api/status',{method:'POST',headers:{'Content-Type':
         </div>
         <textarea spellcheck="false" :value="frontEdit" @input="frontEdit=$event.target.value;changed()" rows="8"></textarea>
       </div>
-    </template>
-
-    <div v-if="page" class="preview-html" v-html="page"></div>
-    <div v-show="!page" class="workspace" :class="{split,dragging:dragOver}" @paste="onEditorPaste" @dragover="onEditorDragOver" @dragleave="onEditorDragLeave" @drop="onEditorDrop">
+    <div class="workspace" :class="{split,dragging:dragOver}" @paste="onEditorPaste" @dragover="onEditorDragOver" @dragleave="onEditorDragLeave" @drop="onEditorDrop">
       <div id="editor"></div>
-      <div v-if="split" class="render" v-html="rendered"></div>
+      <div v-show="split" class="render" v-html="rendered"></div>
     </div>
   </article>
 

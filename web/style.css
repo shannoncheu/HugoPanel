@@ -550,7 +550,6 @@ code{background:var(--tag);color:var(--ac);padding:2px 6px;border-radius:4px;fon
 .prop-date{color:var(--tx);font-size:13px}
 .prop-val-tags{position:relative}
 .prop-tags{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-height:26px}
-.prop-empty{font-size:12.5px}
 
 .slug-pill{
   display:inline-flex;
@@ -836,16 +835,15 @@ textarea:focus{outline:0}
 body.dark .cm-content span{color:#c5b1fb}
 body.dark .cm-editor .cm-selectionBackground,
 body.dark .cm-editor.cm-focused .cm-selectionBackground{background:color-mix(in srgb,var(--ac) 28%,transparent)}
-.workspace.split{display:grid;grid-template-columns:1fr 1fr;gap:24px}
+.workspace.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px}
 .workspace>*{min-width:0}
-.workspace .render{border-left:1px solid var(--line);padding-left:24px;overflow-wrap:anywhere;overflow-x:auto}
+.workspace .render{border-left:1px solid var(--line);padding-left:24px;overflow-wrap:anywhere;overflow-x:auto;contain:layout style}
 .render p{font:inherit;margin:0 0 .65em}
-.render pre,.preview-html pre{background:var(--surf);border:1px solid var(--line);padding:13px 15px;border-radius:9px;overflow:auto}
-.render blockquote,.preview-html blockquote{margin:1em 0;padding:2px 0 2px 15px;border-left:3px solid var(--ac);color:var(--mut)}
-.render .link,.preview-html a{color:var(--ac);text-decoration:underline;text-underline-offset:2px}
-.preview-html{margin-top:22px;line-height:1.9;overflow-wrap:anywhere;overflow-x:auto}
-.render img,.preview-html img{display:block;max-width:100%;height:auto;border-radius:8px;margin:.75em 0;border:1px solid var(--line)}
-.preview-html table{display:block;width:max-content;max-width:100%;overflow-x:auto}
+.render pre{background:var(--surf);border:1px solid var(--line);padding:13px 15px;border-radius:9px;overflow:auto}
+.render blockquote{margin:1em 0;padding:2px 0 2px 15px;border-left:3px solid var(--ac);color:var(--mut)}
+.render .link{color:var(--ac);text-decoration:underline;text-underline-offset:2px}
+.render img{display:block;max-width:100%;height:auto;border-radius:8px;margin:.75em 0;border:1px solid var(--line)}
+.render table{display:block;width:max-content;max-width:100%;overflow-x:auto}
 .focus aside{display:none}
 .focus main{margin-left:0}
 .focus header,.focus footer{left:0}
@@ -1565,7 +1563,6 @@ td.tnum{font-size:12.5px;white-space:nowrap}
 /* 编辑区只做透明度渐显，避免位移影响 CodeMirror 的光标测量 */
 main>article{animation:fadeIn .18s ease-out backwards}
 .library{animation:viewIn .2s cubic-bezier(.2,.8,.2,1) backwards}
-.preview-html,.workspace.split .render{animation:fadeIn .18s ease-out backwards}
 .library tbody tr{animation:fadeIn .16s ease-out backwards}
 .error{animation:toastIn .18s cubic-bezier(.2,.8,.2,1) backwards}
 .cmd-backdrop{animation:fadeIn .14s ease-out backwards}

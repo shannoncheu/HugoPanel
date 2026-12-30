@@ -1,5 +1,3 @@
-const CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">`
-
 function findClosingDelimiterLine(lines, startLine, sep) {
   const isToml = sep === '+++'
   let tomlMulti = null
@@ -466,16 +464,6 @@ export function renderMarkdown(md, body) {
     )
 }
 
-export function injectPreviewCSP(html) {
-  if (/<head(?:\s[^>]*)?>/i.test(html)) {
-    return html.replace(/<head(?:\s[^>]*)?>/i, m => m + CSP_META)
-  }
-  if (/^\s*<!doctype[^>]*>/i.test(html)) {
-    return html.replace(/^\s*<!doctype[^>]*>/i, m => m + CSP_META)
-  }
-  return CSP_META + html
-}
-
 export function sortPosts(posts) {
   return [...posts].sort((a, b) => {
     const da = a.RawDate || a.Date || ''
@@ -546,40 +534,6 @@ export function filterPosts(posts, tab, q, activeTag = '') {
       field.toLowerCase().includes(needle)
     )
   })
-}
-
-const BLOCKED_PREVIEW_TAGS = 'script,iframe,object,embed,style,link,meta,base,form,textarea,input,button,select,noscript,template,svg,math'
-
-export function sanitizePreviewDoc(doc) {
-  const body = doc?.body
-  if (!body) return ''
-  body.querySelectorAll(BLOCKED_PREVIEW_TAGS).forEach(n => n.remove())
-  for (const el of body.querySelectorAll('*')) {
-    const tag = (el.tagName || '').toLowerCase()
-    for (const attr of Array.from(el.attributes || [])) {
-      const name = attr.name.toLowerCase()
-      const val = (attr.value || '').trim()
-      if (name.startsWith('on') || name === 'srcdoc' || name === 'formaction') {
-        el.removeAttribute(attr.name)
-        continue
-      }
-      if (['href', 'src', 'xlink:href', 'action', 'poster'].includes(name)) {
-        const cleaned = val.replace(/[\u0000-\u001f\u007f\s]+/g, '').toLowerCase()
-        if (
-          cleaned.startsWith('javascript:') ||
-          cleaned.startsWith('vbscript:') ||
-          (cleaned.startsWith('data:') && !(tag === 'img' && name === 'src' && /^data:image\/(png|jpe?g|gif|webp|avif);/i.test(cleaned)))
-        ) {
-          el.removeAttribute(attr.name)
-        }
-        continue
-      }
-      if (name === 'style' && /(?:url\s*\(|expression\s*\(|@import)/i.test(val)) {
-        el.removeAttribute(attr.name)
-      }
-    }
-  }
-  return body.innerHTML || ''
 }
 
 function extractScalarComment(rest, isToml) {

@@ -1,8 +1,8 @@
 import {createApp, nextTick, h} from 'vue/dist/vue.esm-bundler.js'
 import {CircleArrowUp,RefreshCw,CircleCheck,CircleAlert,LoaderCircle,GitCommitHorizontal,ArrowRight,Info,Terminal,Files,FilePenLine,History,FileText,Search,Sun,Moon,Calendar,Tag,Hash,Plus,X,Check,Copy,LogOut,ChevronRight,Menu,Ellipsis,Clock,Pencil,Trash2,RotateCcw,ExternalLink,SlidersHorizontal,Columns2,Maximize2,Minimize2,Undo2,Redo2,Heading1,Heading2,Heading3,Bold,Italic,Strikethrough,Code,Link2,Image,List,ListOrdered,ListChecks,TextQuote,SquareCode,Table2,Minus,FoldVertical} from 'lucide'
-import {splitFrontmatter,assembleBody,withTags,withTitle,withDraft,withDate,applyTool,renderMarkdown,sanitizePreviewDoc,sortPosts,dedupeTags,countTags,filterPosts,addTagToList,removeTagFromList,parseHistoryEntry} from './editor.js'
+import {splitFrontmatter,assembleBody,withTags,withTitle,withDraft,withDate,applyTool,renderMarkdown,sortPosts,dedupeTags,countTags,filterPosts,addTagToList,removeTagFromList,parseHistoryEntry} from './editor.js'
 
-let view,timer,draw,copyTimer,themeTimer,cmdReturnFocus=null,queue=Promise.resolve()
+let view,timer,draw,copyTimer,themeTimer,splitRaf=0,renderedSrc=null,cmdReturnFocus=null,queue=Promise.resolve()
 const hasDraggedFiles=e=>Array.from(e?.dataTransfer?.types||[]).includes('Files')
 let cmMod,cmPromise,mdInst,mdPromise
 function loadCM(){
@@ -12,6 +12,12 @@ function loadCM(){
 function loadMD(){
  if(mdInst)return Promise.resolve(mdInst)
  return mdPromise ||= import('./md.js').then(m=>{mdInst=m.createMarkdown();return mdInst}).catch(e=>{mdPromise=null;throw e})
+}
+function preloadMD(){
+ if(mdInst||mdPromise)return
+ const run=()=>loadMD().catch(()=>{})
+ if(typeof requestIdleCallback==='function')requestIdleCallback(run,{timeout:1500})
+ else setTimeout(run,300)
 }
 
 async function hash(s){return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s))),v=>v.toString(16).padStart(2,'0')).join('')}
@@ -250,6 +256,7 @@ const actions={...tagActions,
   this.titleEdit=this.post.Title||''
   this.conflict=!!this.post.Conflict
   this.showMeta=false
+  cancelAnimationFrame(splitRaf);splitRaf=0;renderedSrc=null
   this.rendered=''
   nextTick(()=>this.resizeTitle())
  },
@@ -335,24 +342,45 @@ const actions={...tagActions,
    this.$refs.deletePostDialog?.close()
    this.posts=this.posts.filter(x=>x.File!==file)
    view?.destroy();view=null
-   this.post=null;this.focus=false;this.page='';this.conflict=false;this.tagPopOpen=false;this.inlineTag='';this.copiedUrl=false;this.moreOpen=false;this.tab='全部文章'
+   cancelAnimationFrame(splitRaf);splitRaf=0;renderedSrc=null;this.rendered=''
+   this.post=null;this.focus=false;this.conflict=false;this.tagPopOpen=false;this.inlineTag='';this.copiedUrl=false;this.moreOpen=false;this.tab='全部文章'
    this.status='文章已删除'
   }finally{this.busy=false}
  },
  scheduleSave(){clearTimeout(timer);timer=setTimeout(()=>this.save(),1700)},
  changed(){this.status='待暂存';if(!this.busy&&!this.conflict)this.scheduleSave();clearTimeout(draw);draw=setTimeout(()=>this.renderBody(),this.split?220:160)},
- toggleSplit(){this.split=!this.split;this.renderBody();nextTick(()=>view?.requestMeasure())},
+ preloadSplit(){loadMD().catch(()=>{})},
+ toggleSplit(){
+  this.split=!this.split
+  cancelAnimationFrame(splitRaf);splitRaf=0
+  if(this.split&&view&&view.state.doc.toString()!==renderedSrc){
+   // 把 Markdown 解析和 DOM 注入移到下一帧，避免与宽屏重排、编辑器折行重测挤在同一帧。
+   splitRaf=requestAnimationFrame(()=>{splitRaf=0;this.renderSplit()})
+  }
+  nextTick(()=>{this.resizeTitle();view?.requestMeasure()})
+ },
  renderBody(){
   if(!view)return
   const body=view.state.doc.toString()
   this.count=body.replace(/\s/g,'').length
-  if(!this.split)return
+  if(this.split)this.renderSplit()
+ },
+ renderSplit(){
+  if(!this.split||!view)return
+  const body=view.state.doc.toString()
+  if(body===renderedSrc)return
   if(mdInst){
    this.rendered=renderMarkdown(mdInst,body)
+   renderedSrc=body
    return
   }
+  const file=this.post?.File
   loadMD().then(m=>{
-   if(this.split&&view)this.rendered=renderMarkdown(m,view.state.doc.toString())
+   if(!this.split||!view||this.post?.File!==file)return
+   const cur=view.state.doc.toString()
+   if(cur===renderedSrc)return
+   this.rendered=renderMarkdown(m,cur)
+   renderedSrc=cur
   }).catch(()=>{this.err='分栏预览加载失败，请重试'})
  },
  tool(name){
@@ -364,7 +392,7 @@ const actions={...tagActions,
   view.dispatch({changes:{from:change.from,to:change.to,insert:change.insert},selection:{anchor:change.anchor,head:change.head},scrollIntoView:true});view.focus()
  },
  async uploadImage(file){
-  if(!file||!view||!this.post||this.page||this.conflict||this.uploading)return
+  if(!file||!view||!this.post||this.conflict||this.uploading)return
   if(!/^image\/(png|jpe?g|gif|webp)$/i.test(file.type||'')){
    this.err='仅支持 PNG、JPEG、GIF、WebP 图片'
    return
@@ -388,7 +416,7 @@ const actions={...tagActions,
     throw Error(v?.error||`上传失败 (HTTP ${r.status})`)
    }
    if(!v?.url)throw Error('上传返回了无效结果')
-   if(!view||this.post?.File!==targetFile||this.page)return
+   if(!view||this.post?.File!==targetFile)return
    const md=`![${v.alt||'图片'}](${v.url})`
    const {from,to}=view.state.selection.main
    view.dispatch({changes:{from,to,insert:md},selection:{anchor:from+md.length},scrollIntoView:true})
@@ -408,7 +436,7 @@ const actions={...tagActions,
  onEditorPaste(e){
   const items=e.clipboardData?.items
   // 仅在正文编辑器内粘贴图片时上传，标题框等其它输入框保持原生粘贴行为。
-  if(!items||this.page||this.conflict||!e.target?.closest?.('#editor'))return
+  if(!items||this.conflict||!e.target?.closest?.('#editor'))return
   for(const item of items){
    if(item.kind==='file'&&/^image\/(png|jpe?g|gif|webp)$/i.test(item.type)){
     e.preventDefault()
@@ -420,7 +448,7 @@ const actions={...tagActions,
  },
  onEditorDragOver(e){
   // 只拦截来自系统的文件拖拽；编辑器内部的文本拖拽交给 CodeMirror 原生处理。
-  if(this.page||this.conflict||!hasDraggedFiles(e))return
+  if(this.conflict||!hasDraggedFiles(e))return
   e.preventDefault()
   if(e.dataTransfer)e.dataTransfer.dropEffect='copy'
   if(!this.dragOver)this.dragOver=true
@@ -433,7 +461,7 @@ const actions={...tagActions,
  },
  onEditorDrop(e){
   this.dragOver=false
-  if(this.page||this.conflict||!hasDraggedFiles(e))return
+  if(this.conflict||!hasDraggedFiles(e))return
   e.preventDefault()
   const file=e.dataTransfer?.files?.[0]
   if(file&&/^image\//i.test(file.type||''))this.uploadImage(file)
@@ -656,7 +684,7 @@ const updateActions={
 }
 
 const app=createApp({
- data:()=>({...initial(),posts:[],savedTags:[],token:'',publicURL:'',post:null,status:'',err:'',page:'',tab:'全部文章',q:'',activeTag:'',expanded:false,busy:false,conflict:false,authExpired:false,history:[],releases:[],mountedAt:0,upd:null,updChecking:false,updCheckErr:'',updPhase:'',updStep:0,updTarget:'',updId:'',updMsg:'',updErr:'',updRolled:false,updRestarting:false,updStarting:false,updCopied:''}),
+ data:()=>({...initial(),posts:[],savedTags:[],token:'',publicURL:'',post:null,status:'',err:'',tab:'全部文章',q:'',activeTag:'',expanded:false,busy:false,conflict:false,authExpired:false,history:[],releases:[],mountedAt:0,upd:null,updChecking:false,updCheckErr:'',updPhase:'',updStep:0,updTarget:'',updId:'',updMsg:'',updErr:'',updRolled:false,updRestarting:false,updStarting:false,updCopied:''}),
  computed:{
   tags(){return dedupeTags(this.posts,this.savedTags)},
   tagCounts(){return countTags(this.posts)},
@@ -699,7 +727,7 @@ const app=createApp({
     {id:'a:update',kind:'act',action:'update',icon:'CircleArrowUp',title:'检查面板更新',hint:this.upd?.state==='available'?'有新版本':'版本'},
     {id:'a:theme',kind:'act',action:'theme',icon:this.isDark?'Sun':'Moon',title:this.isDark?'切换到浅色模式':'切换到深色模式',hint:'外观'}
    ]
-   if(this.post&&!this.page){
+   if(this.post){
     acts.push({id:'a:split',kind:'act',action:'split',icon:'Columns2',title:this.split?'关闭分栏预览':'开启分栏预览',hint:'编辑'})
     acts.push({id:'a:focus',kind:'act',action:'focus',icon:this.focus?'Minimize2':'Maximize2',title:this.focus?'退出专注模式':'进入专注模式',hint:'编辑'})
    }
@@ -761,7 +789,7 @@ const app=createApp({
    if((e.metaKey||e.ctrlKey)&&this.token){
     const k=e.key.toLowerCase()
     const inEditor=document.querySelector('#editor')?.contains(document.activeElement)
-    if(this.post&&!this.page&&inEditor&&['b','i'].includes(k)){e.preventDefault();this.tool(k==='b'?'Bold':'Italic')}
+    if(this.post&&inEditor&&['b','i'].includes(k)){e.preventDefault();this.tool(k==='b'?'Bold':'Italic')}
     if(this.post&&k==='s'){e.preventDefault();if(!this.busy&&!this.conflict)this.save()}
     if(k==='k'){e.preventDefault();this.openCmd()}
    }
@@ -799,7 +827,7 @@ const app=createApp({
       this.authExpired=true
       if(!this.dirty()&&Date.now()-this.mountedAt>3000&&Date.now()-readReloadStamp()>5000)this.relogin()
      }
-     if(r.status===409&&['save','preview','publish','delete'].includes(path)&&v?.error?.includes('内容已变化'))this.conflict=true
+     if(r.status===409&&['save','publish','delete'].includes(path)&&v?.error?.includes('内容已变化'))this.conflict=true
      throw Error(v?.error||(r.status>=500?`服务暂时不可用 (HTTP ${r.status})`:`请求失败 (HTTP ${r.status})`))
     }
     if(v===null&&raw)throw Error('服务返回了无效响应')
@@ -813,7 +841,7 @@ const app=createApp({
    if(this.dirty()&&!this.conflict&&!await this.save(true))return
    if(await this.api('logout')||this.authExpired){window.onbeforeunload=null;clearReloadStamp();location.reload()}
   },
-  relogin(){clearTimeout(timer);clearTimeout(draw);clearTimeout(copyTimer);this.tagPopOpen=false;this.moreOpen=false;this.cmdOpen=false;this.inlineTag='';this.copiedUrl=false;view?.destroy();view=null;this.post=null;this.page='';this.status='';this.conflict=false;this.authExpired=false;this.token='';window.onbeforeunload=null;setReloadStamp();location.reload()},
+  relogin(){clearTimeout(timer);clearTimeout(draw);clearTimeout(copyTimer);cancelAnimationFrame(splitRaf);splitRaf=0;renderedSrc=null;this.rendered='';this.tagPopOpen=false;this.moreOpen=false;this.cmdOpen=false;this.inlineTag='';this.copiedUrl=false;view?.destroy();view=null;this.post=null;this.status='';this.conflict=false;this.authExpired=false;this.token='';window.onbeforeunload=null;setReloadStamp();location.reload()},
   async refresh(){const ps=await this.api('list');if(ps)this.posts=sortPosts(ps)},
   async go(t,q='',tag='',skipSave=false){
    if(this.busy||this.tagMutating)return
@@ -822,7 +850,8 @@ const app=createApp({
     if(!skipSave&&!await this.save(true))return
     clearTimeout(timer);clearTimeout(draw);clearTimeout(copyTimer)
     view?.destroy();view=null
-    this.post=null;this.focus=false;this.page='';this.status='';this.conflict=false;this.expanded=false;this.tagPopOpen=false;this.moreOpen=false;this.cmdOpen=false;this.inlineTag='';this.copiedUrl=false;this.tab=t;this.q=q;this.activeTag=tag
+    cancelAnimationFrame(splitRaf);splitRaf=0;renderedSrc=null;this.rendered=''
+    this.post=null;this.focus=false;this.status='';this.conflict=false;this.expanded=false;this.tagPopOpen=false;this.moreOpen=false;this.cmdOpen=false;this.inlineTag='';this.copiedUrl=false;this.tab=t;this.q=q;this.activeTag=tag
     if(t==='构建记录'){
      const [hist,rels]=await Promise.all([this.api('history'),this.api('releases')])
      this.history=hist||[]
@@ -845,7 +874,7 @@ const app=createApp({
   },
   async open(p,skipSave=false){
    if(this.busy||this.tagMutating)return
-   if(!skipSave&&this.post?.File===p.File&&!this.page){this.expanded=false;this.moreOpen=false;return}
+   if(!skipSave&&this.post?.File===p.File){this.expanded=false;this.moreOpen=false;return}
    this.busy=true
    try{
     if(!skipSave&&!await this.save(true))return
@@ -853,12 +882,12 @@ const app=createApp({
     clearTimeout(timer);clearTimeout(draw);clearTimeout(copyTimer)
     view?.destroy();view=null
     const target=this.posts.find(x=>x.File===p.File)||p
-    this.page='';this.post=target;this.expanded=false;this.tagPopOpen=false;this.moreOpen=false;this.cmdOpen=false;this.inlineTag='';this.copiedUrl=false;this.prepare();this.status=this.post.Pending?'已暂存':''
+    this.post=target;this.expanded=false;this.tagPopOpen=false;this.moreOpen=false;this.cmdOpen=false;this.inlineTag='';this.copiedUrl=false;this.prepare();this.status=this.post.Pending?'已暂存':''
     await nextTick()
     const el=document.querySelector('#editor')
     if(!el||this.post?.File!==target.File)return
     view=cm.createEditor(this.startBody,el,()=>this.changed())
-    this.renderBody();window.scrollTo(0,0)
+    this.renderBody();if(!this.split)preloadMD();window.scrollTo(0,0)
    }catch{
     this.err='编辑器加载失败，请刷新重试'
    }finally{this.busy=false}
@@ -913,25 +942,6 @@ const app=createApp({
    queue=queue.catch(()=>false).then(run).catch(e=>{this.err=e.message||'暂存失败';this.status='暂存失败';return false})
    return queue
   },
-  async preview(){
-   this.tagPopOpen=false;this.moreOpen=false;this.inlineTag='';this.copiedUrl=false
-   if(this.page){this.page='';nextTick(()=>{view?.requestMeasure();this.resizeTitle()});return}
-   if(this.busy||this.tagMutating)return
-   this.busy=true
-   try{
-    if(!await this.save(true))return
-    const snapFile=this.post.File
-    const snapText=this.post.Text
-    const h=await this.api('preview',this.post,await hash(this.post.Text))
-    if(h&&this.post?.File===snapFile&&this.post?.Text===snapText&&!this.dirty()){
-     const parsed=new DOMParser().parseFromString(h,'text/html')
-     this.page=sanitizePreviewDoc(parsed)
-    }
-   }finally{
-    this.busy=false
-    if(this.dirty()&&!this.conflict)this.scheduleSave()
-   }
-  },
   async publish(){
    this.tagPopOpen=false;this.moreOpen=false;this.inlineTag='';this.copiedUrl=false
    if(this.busy||this.tagMutating)return
@@ -961,7 +971,8 @@ const app=createApp({
     if(r.deleted){
      this.posts=this.posts.filter(x=>x.File!==file)
      view?.destroy();view=null
-     this.post=null;this.conflict=false;this.page='';this.status='';this.tab='全部文章'
+     cancelAnimationFrame(splitRaf);splitRaf=0;renderedSrc=null;this.rendered=''
+     this.post=null;this.conflict=false;this.status='';this.tab='全部文章'
     }else{
      this.update(r)
     }

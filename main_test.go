@@ -647,57 +647,8 @@ func TestUnicodeTagAddAndDelete(t *testing.T) {
 	}
 }
 
-func TestPreviewDoesNotBlockConcurrentList(t *testing.T) {
-	tmp, cleanup := setupTestEnv(t)
-	defer cleanup()
-
-	slowHugo := filepath.Join(tmp, "slow-hugo")
-	script := `#!/bin/sh
-sleep 0.35
-mkdir -p public/p/1
-printf '<html><body>preview ok</body></html>' > public/p/1/index.html
-`
-	if err := os.WriteFile(slowHugo, []byte(script), 0755); err != nil {
-		t.Fatal(err)
-	}
-	cfg.HugoBinary = slowHugo
-
-	post := "+++\ntitle = \"Concurrent\"\nurl = \"/p/1/\"\ndate = \"2025-12-01T10:00:00Z\"\n+++\nBody\n"
-	if err := os.WriteFile("site/content/blog/c.md", []byte(post), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	rec, out := apiCall(t, "login", map[string]string{"Password": "validpass123"}, nil, "", "")
-	if rec.Code != 200 {
-		t.Fatalf("login failed: %d %v", rec.Code, out)
-	}
-	cookie := rec.Result().Cookies()[0]
-	csrf := out["token"].(string)
-
-	previewDone := make(chan int, 1)
-	go func() {
-		p := Post{File: "c.md", Text: post, Base: digest([]byte(post))}
-		r, _ := apiCall(t, "preview", p, cookie, csrf, digest([]byte(post)))
-		previewDone <- r.Code
-	}()
-
-	time.Sleep(80 * time.Millisecond)
-	start := time.Now()
-	listRec, _ := apiCall(t, "list", map[string]any{}, cookie, csrf, "")
-	elapsed := time.Since(start)
-	if listRec.Code != 200 {
-		t.Fatalf("concurrent list failed: %d", listRec.Code)
-	}
-	if elapsed >= 220*time.Millisecond {
-		t.Fatalf("expected /api/list not blocked by slow preview, took %v", elapsed)
-	}
-	if code := <-previewDone; code != 200 {
-		t.Fatalf("preview failed with code %d", code)
-	}
-}
-
 func TestHealthHeadSemaphoresAndMDCache(t *testing.T) {
-	tmp, cleanup := setupTestEnv(t)
+	_, cleanup := setupTestEnv(t)
 	defer cleanup()
 
 	// 1. /api/health supports GET, HEAD (empty body), POST, rejects PUT
@@ -755,39 +706,10 @@ func TestHealthHeadSemaphoresAndMDCache(t *testing.T) {
 	cookie := rec.Result().Cookies()[0]
 	csrf := out["token"].(string)
 
-	// 4. previewSem caps concurrent previews at 2 while /api/list stays responsive
-	slowHugo := filepath.Join(tmp, "slow-hugo-sem")
-	script := `#!/bin/sh
-sleep 0.35
-mkdir -p public/p/1
-printf '<html><body>preview ok</body></html>' > public/p/1/index.html
-`
-	if err := os.WriteFile(slowHugo, []byte(script), 0755); err != nil {
-		t.Fatal(err)
-	}
-	cfg.HugoBinary = slowHugo
-
-	done := make(chan int, 2)
-	for i := 0; i < 2; i++ {
-		go func() {
-			p := Post{File: "cache.md", Text: v2, Base: digest([]byte(v2))}
-			r, _ := apiCall(t, "preview", p, cookie, csrf, digest([]byte(v2)))
-			done <- r.Code
-		}()
-	}
-	time.Sleep(80 * time.Millisecond)
-	p3 := Post{File: "cache.md", Text: v2, Base: digest([]byte(v2))}
-	r3, _ := apiCall(t, "preview", p3, cookie, csrf, digest([]byte(v2)))
-	if r3.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 for 3rd concurrent preview, got %d", r3.Code)
-	}
-	listRec, _ := apiCall(t, "list", map[string]any{}, cookie, csrf, "")
-	if listRec.Code != 200 {
-		t.Fatalf("expected /api/list 200 while previews running, got %d", listRec.Code)
-	}
-	for i := 0; i < 2; i++ {
-		if code := <-done; code != 200 {
-			t.Fatalf("preview %d failed with code %d", i, code)
-		}
+	// 4. /api/preview has been removed and returns 404
+	pRemoved := Post{File: "cache.md", Text: v2, Base: digest([]byte(v2))}
+	rPreview, _ := apiCall(t, "preview", pRemoved, cookie, csrf, digest([]byte(v2)))
+	if rPreview.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for removed /api/preview, got %d", rPreview.Code)
 	}
 }

@@ -399,13 +399,8 @@ func prepareStage(ctx context.Context, overlays map[string][]byte) (string, erro
 	return stageDir, nil
 }
 
-func runHugo(ctx context.Context, stageDir string, preview bool) error {
-	args := []string{"--destination", "public"}
-	if preview {
-		args = append(args, "-D", "-F")
-	} else {
-		args = append([]string{"--gc", "--minify", "--cleanDestinationDir"}, args...)
-	}
+func runHugo(ctx context.Context, stageDir string) error {
+	args := []string{"--gc", "--minify", "--cleanDestinationDir", "--destination", "public"}
 	cmd := exec.CommandContext(ctx, cfg.HugoBinary, args...)
 	cmd.Dir = stageDir
 	out, err := cmd.CombinedOutput()
@@ -414,23 +409,6 @@ func runHugo(ctx context.Context, stageDir string, preview bool) error {
 		return fmt.Errorf("Hugo 构建失败，请检查文章或构建日志")
 	}
 	return nil
-}
-
-func runHugoPreview(reqCtx context.Context, stageDir, targetURL string) (string, error) {
-	ctx, cancel := context.WithTimeout(reqCtx, 30*time.Second)
-	defer cancel()
-	if err := ctx.Err(); err != nil {
-		return "", fmt.Errorf("构建已取消或超时")
-	}
-	if err := runHugo(ctx, stageDir, true); err != nil {
-		return "", err
-	}
-	targetRel := filepath.Join(filepath.FromSlash(strings.TrimPrefix(targetURL, "/")), "index.html")
-	page, err := os.ReadFile(filepath.Join(stageDir, "public", targetRel))
-	if err != nil {
-		return "", fmt.Errorf("未生成目标页面，请检查日期、短链和 draft 字段")
-	}
-	return string(page), nil
 }
 
 func moveBuiltToRelease(builtPublic, releasesDir string) (releaseName, releasePath string, err error) {
@@ -538,50 +516,47 @@ func switchReleaseLinks(releasesDir, releaseName, publicDir string) (func(), err
 	return rollback, nil
 }
 
-func build(reqCtx context.Context, p Post, preview bool) (string, error) {
+func build(reqCtx context.Context, p Post) error {
 	ctx, cancel := context.WithTimeout(reqCtx, 30*time.Second)
 	defer cancel()
 	rel := filepath.Join("content", "blog", p.File)
 	stageDir, err := prepareStage(ctx, map[string][]byte{rel: []byte(p.Text)})
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer os.RemoveAll(stageDir)
 
-	if preview {
-		return runHugoPreview(ctx, stageDir, p.URL)
-	}
-	if err := runHugo(ctx, stageDir, false); err != nil {
-		return "", err
+	if err := runHugo(ctx, stageDir); err != nil {
+		return err
 	}
 	targetRel := filepath.Join(filepath.FromSlash(strings.TrimPrefix(p.URL, "/")), "index.html")
 	builtPublic := filepath.Join(stageDir, "public")
 	if _, err := os.Stat(filepath.Join(builtPublic, targetRel)); err != nil {
-		return "", fmt.Errorf("未生成目标页面，请检查日期、短链和 draft 字段")
+		return fmt.Errorf("未生成目标页面，请检查日期、短链和 draft 字段")
 	}
 
 	dest, err := safeBlogPath(cfg.SiteDir, p.File)
 	if err != nil {
-		return "", err
+		return err
 	}
 	old, err := os.ReadFile(dest)
 	missing := os.IsNotExist(err)
 	if (err != nil && !missing) || digest(old) != p.Base {
-		return "", fmt.Errorf("文件已变化")
+		return fmt.Errorf("文件已变化")
 	}
 
 	releaseName, releasePath, err := moveBuiltToRelease(builtPublic, cfg.ReleasesDir)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if _, err := os.Stat(filepath.Join(releasePath, targetRel)); err != nil {
 		os.RemoveAll(releasePath)
-		return "", fmt.Errorf("发布目录校验失败，未找到目标页面")
+		return fmt.Errorf("发布目录校验失败，未找到目标页面")
 	}
 
 	if err := atomicWriteFile(dest, []byte(p.Text), 0644); err != nil {
 		os.RemoveAll(releasePath)
-		return "", err
+		return err
 	}
 	restoreSource := func() {
 		if missing {
@@ -595,16 +570,16 @@ func build(reqCtx context.Context, p Post, preview bool) (string, error) {
 	rollbackLinks, err := switchReleaseLinks(cfg.ReleasesDir, releaseName, cfg.PublicDir)
 	if err != nil {
 		restoreSource()
-		return "", err
+		return err
 	}
 	if _, err := db.Exec("DELETE FROM drafts WHERE file=?", p.File); err != nil {
 		rollbackLinks()
 		restoreSource()
-		return "", err
+		return err
 	}
 	pruneOldReleases(cfg.ReleasesDir, keepReleases)
 	enforceDBPermissions(cfg.DataDir)
-	return "", nil
+	return nil
 }
 
 func publishStagedChanges(reqCtx context.Context, files []diskFileChange, commitDB func() error) error {
@@ -625,7 +600,7 @@ func publishStagedChanges(reqCtx context.Context, files []diskFileChange, commit
 	}
 	defer os.RemoveAll(stageDir)
 
-	if err := runHugo(ctx, stageDir, false); err != nil {
+	if err := runHugo(ctx, stageDir); err != nil {
 		return err
 	}
 	builtPublic := filepath.Join(stageDir, "public")

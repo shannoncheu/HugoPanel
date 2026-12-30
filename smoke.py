@@ -57,9 +57,8 @@ with tempfile.TemporaryDirectory(dir='.') as wd:
             ps = req('list')
             assert len(ps) == 5 and all(p['URL'] for p in ps), ps
             for p in ps:
-                assert p['Title'] in req('preview', p)
                 assert req('save', p)['Text'] == p['Text']
-            print('5 previews / 2 formats OK')
+            print('5 saves / 2 formats OK')
 
             p = req('new')
             assert p['URL'] == '/p/6/', p

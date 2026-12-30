@@ -84,7 +84,7 @@ func TestDeleteDraftPublishedConflictAndRollback(t *testing.T) {
 	// 2. Publish an article, then verify stale revision returns 409
 	pubText := "+++\ntitle = \"Published Post\"\nurl = \"/p/1/\"\ndate = \"2025-12-01T10:00:00Z\"\ntags = [\"Go\"]\ndraft = false\n+++\nLive body\n"
 	p := Post{File: "live.md", Text: pubText, Base: digest(nil), Title: "Published Post", URL: "/p/1/"}
-	if _, err := build(context.Background(), p, false); err != nil {
+	if err := build(context.Background(), p); err != nil {
 		t.Fatalf("publish failed: %v", err)
 	}
 	rec409 := postAPI(t, "/api/delete", map[string]any{"File": "live.md", "Base": digest([]byte(pubText))}, cookie, csrf, "wrong-rev")
@@ -396,7 +396,7 @@ func TestReleasesListAndRollback(t *testing.T) {
 	base := digest(nil)
 	for _, label := range []string{"BODY_V1", "BODY_V2", "BODY_V3"} {
 		txt := strings.ReplaceAll(v1, "BODY_V1", label)
-		if _, err := build(context.Background(), Post{File: "r.md", Text: txt, Base: base, Title: label, URL: "/p/1/"}, false); err != nil {
+		if err := build(context.Background(), Post{File: "r.md", Text: txt, Base: base, Title: label, URL: "/p/1/"}); err != nil {
 			t.Fatalf("build %s failed: %v", label, err)
 		}
 		curText = txt

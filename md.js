@@ -6,7 +6,7 @@ export function createMarkdown() {
     const src = tokens[i].attrGet('src') || ''
     const alt = md.utils.escapeHtml(tokens[i].content || '')
     if (/^\/images\/[a-zA-Z0-9/_-]+\.(?:png|jpe?g|gif|webp)$/i.test(src) && !src.includes('..')) {
-      return `<img src="${md.utils.escapeHtml(src)}" alt="${alt}" loading="lazy">`
+      return `<img src="${md.utils.escapeHtml(src)}" alt="${alt}" loading="lazy" decoding="async">`
     }
     return '〔图片 · ' + alt + '〕'
   }

@@ -23,7 +23,7 @@ func TestVersionedReleasesPermissionsRollbackAndRetention(t *testing.T) {
 	}
 
 	// 11. Successful Hugo build switches current & sets permissions
-	if _, err := build(context.Background(), p, false); err != nil {
+	if err := build(context.Background(), p); err != nil {
 		t.Fatalf("first publish failed: %v", err)
 	}
 	currentLink := filepath.Join(cfg.ReleasesDir, "current")
@@ -65,7 +65,7 @@ func TestVersionedReleasesPermissionsRollbackAndRetention(t *testing.T) {
 	failFlag := filepath.Join(cfg.SiteDir, "fail.flag")
 	os.WriteFile(failFlag, []byte("fail"), 0644)
 	pFail := Post{File: "a.md", Text: strings.ReplaceAll(v1, "V1 body", "VFAIL"), Base: digest([]byte(v1)), Title: "Fail", URL: "/p/1/"}
-	if _, err := build(context.Background(), pFail, false); err == nil {
+	if err := build(context.Background(), pFail); err == nil {
 		t.Fatal("expected build failure when fail.flag exists")
 	}
 	afterFailRel, _ := os.Readlink(currentLink)
@@ -80,7 +80,7 @@ func TestVersionedReleasesPermissionsRollbackAndRetention(t *testing.T) {
 	}
 	vBad := strings.ReplaceAll(v1, "V1 body", "VROLLBACK")
 	pRollback := Post{File: "a.md", Text: vBad, Base: digest([]byte(v1)), Title: "Rollback", URL: "/p/1/"}
-	if _, err := build(context.Background(), pRollback, false); err == nil {
+	if err := build(context.Background(), pRollback); err == nil {
 		t.Fatal("expected publish error from hook")
 	}
 	afterReleaseSwitchHook = nil
@@ -106,7 +106,7 @@ func TestVersionedReleasesPermissionsRollbackAndRetention(t *testing.T) {
 	for _, label := range []string{"V2", "V3", "V4", "V5"} {
 		nextText := strings.ReplaceAll(v1, "V1 body", label+" body")
 		pn := Post{File: "a.md", Text: nextText, Base: digest([]byte(curText)), Title: label, URL: "/p/1/"}
-		if _, err := build(context.Background(), pn, false); err != nil {
+		if err := build(context.Background(), pn); err != nil {
 			t.Fatalf("publish %s failed: %v", label, err)
 		}
 		curText = nextText
@@ -135,7 +135,7 @@ func TestHandleTagsDeleteAtomicRollback(t *testing.T) {
 	cfg.HugoBinary = makeStubHugo(t, tmp)
 	postV1 := "+++\ntitle = \"Tag Rollback\"\nurl = \"/p/1/\"\ndate = \"2025-12-01T10:00:00Z\"\ntags = [\"DropMe\", \"KeepMe\"]\ndraft = false\n+++\nTag rollback body\n"
 	p := Post{File: "tag.md", Text: postV1, Base: digest(nil), Title: "Tag Rollback", URL: "/p/1/"}
-	if _, err := build(context.Background(), p, false); err != nil {
+	if err := build(context.Background(), p); err != nil {
 		t.Fatalf("initial publish failed: %v", err)
 	}
 	currentLink := filepath.Join(cfg.ReleasesDir, "current")

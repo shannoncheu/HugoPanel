@@ -6,8 +6,6 @@ import {
   withTags,
   applyTool,
   renderMarkdown,
-  injectPreviewCSP,
-  sanitizePreviewDoc,
   sortPosts,
   dedupeTags,
   countTags,
@@ -19,6 +17,7 @@ import {
   withDate,
   parseHistoryEntry
 } from './editor.js'
+import { createMarkdown } from './md.js'
 
 test('splitFrontmatter and assembleBody handle no trailing newline after delimiter', () => {
   const text = '+++\ntitle = "A"\nurl = "/p/1/"\n+++'
@@ -139,15 +138,16 @@ test('renderMarkdown restores details/summary outside code only', () => {
   )
 })
 
-test('injectPreviewCSP preserves doctype at start and inserts into head', () => {
-  const html = '<!doctype html><html><head><title>Hi</title></head><body>ok</body></html>'
-  const out = injectPreviewCSP(html)
-  assert.ok(out.startsWith('<!doctype html>'))
-  assert.ok(out.includes('<head><meta http-equiv="Content-Security-Policy"'))
-
-  const noHead = '<!doctype html><p>hi</p>'
-  const out2 = injectPreviewCSP(noHead)
-  assert.ok(out2.startsWith('<!doctype html><meta http-equiv="Content-Security-Policy"'))
+test('createMarkdown renders safe local images lazily with async decoding and blocks unsafe URLs', () => {
+  const md = createMarkdown()
+  const out = renderMarkdown(
+    md,
+    '![本地](/images/2026/12/pic.png)\n![外链](https://evil.example/a.png)\n![越界](/images/../secret.png)\n<script>alert(1)</script>'
+  )
+  assert.ok(out.includes('<img src="/images/2026/12/pic.png" alt="本地" loading="lazy" decoding="async">'), out)
+  assert.ok(out.includes('〔图片 · 外链〕'), out)
+  assert.ok(out.includes('〔图片 · 越界〕'), out)
+  assert.ok(!out.includes('<script>'), out)
 })
 
 test('sortPosts, dedupeTags, and filterPosts work deterministically', () => {
@@ -165,79 +165,6 @@ test('sortPosts, dedupeTags, and filterPosts work deterministically', () => {
   // Keyword search must not create cross-field matches across title/file/tag
   assert.deepEqual(filterPosts(sorted, '全部文章', 'later hugo', '').map(p => p.File), [])
   assert.deepEqual(filterPosts(sorted, '草稿箱', '', '').map(p => p.File), ['b.md'])
-})
-
-test('sanitizePreviewDoc removes blocked tags, event handlers, dangerous URLs, and unsafe styles', () => {
-  function makeEl(tagName, attrs = {}) {
-    const map = new Map(Object.entries(attrs))
-    return {
-      tagName: tagName.toUpperCase(),
-      removed: false,
-      get attributes() {
-        return Array.from(map.entries()).map(([name, value]) => ({ name, value }))
-      },
-      remove() {
-        this.removed = true
-      },
-      removeAttribute(name) {
-        map.delete(name)
-      },
-      getAttr(name) {
-        return map.get(name)
-      }
-    }
-  }
-
-  const scriptEl = makeEl('script')
-  const iframeEl = makeEl('iframe')
-  const styleEl = makeEl('style')
-  const svgEl = makeEl('svg')
-  const linkA = makeEl('a', { href: 'javascript:alert(1)', onclick: 'evil()', title: 'bad' })
-  const linkSafe = makeEl('a', { href: 'https://example.com', style: 'text-align:center' })
-  const vbLink = makeEl('a', { href: ' vb\tscript:msgbox(1)', formaction: 'https://evil.example' })
-  const svgDataImg = makeEl('img', { src: 'data:image/svg+xml;base64,PHN2Zz4=', onerror: 'x()', srcdoc: '<p>x</p>' })
-  const pngDataImg = makeEl('img', { src: 'data:image/png;base64,AAAA', style: 'background:url(https://evil.example/x)' })
-  const exprP = makeEl('p', { style: 'width:expression(alert(1))' })
-  const all = [scriptEl, iframeEl, styleEl, svgEl, linkA, linkSafe, vbLink, svgDataImg, pngDataImg, exprP]
-
-  const doc = {
-    body: {
-      querySelectorAll(selector) {
-        if (selector === '*') return all.filter(el => !el.removed)
-        const blocked = new Set(selector.split(',').map(s => s.trim().toUpperCase()))
-        return all.filter(el => !el.removed && blocked.has(el.tagName))
-      },
-      get innerHTML() {
-        return all.filter(el => !el.removed).map(el => el.tagName).join(',')
-      }
-    }
-  }
-
-  const html = sanitizePreviewDoc(doc)
-  assert.equal(html, 'A,A,A,IMG,IMG,P')
-  assert.equal(scriptEl.removed, true)
-  assert.equal(iframeEl.removed, true)
-  assert.equal(styleEl.removed, true)
-  assert.equal(svgEl.removed, true)
-
-  assert.equal(linkA.getAttr('href'), undefined)
-  assert.equal(linkA.getAttr('onclick'), undefined)
-  assert.equal(linkA.getAttr('title'), 'bad')
-
-  assert.equal(linkSafe.getAttr('href'), 'https://example.com')
-  assert.equal(linkSafe.getAttr('style'), 'text-align:center')
-
-  assert.equal(vbLink.getAttr('href'), undefined)
-  assert.equal(vbLink.getAttr('formaction'), undefined)
-
-  assert.equal(svgDataImg.getAttr('src'), undefined)
-  assert.equal(svgDataImg.getAttr('onerror'), undefined)
-  assert.equal(svgDataImg.getAttr('srcdoc'), undefined)
-
-  assert.equal(pngDataImg.getAttr('src'), 'data:image/png;base64,AAAA')
-  assert.equal(pngDataImg.getAttr('style'), undefined)
-
-  assert.equal(exprP.getAttr('style'), undefined)
 })
 
 test('dedupeTags merges saved tags, and addTagToList/removeTagFromList work case-insensitively', () => {
